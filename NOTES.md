@@ -740,3 +740,112 @@ PulseAgent: Anthropic provider adapter with record/replay, tool-call validation,
 find_code behind one repo boundary, secret redaction, an agent loop with budgets and named outcomes,
 hybrid retrieval, prompt caching and a context budget. 24-case eval suite, offline re-scoring. 121 tests.
 
+---
+
+# Phase 2: ARL core
+
+## M2.1 LLM proxy — done (branch: m2.1-proxy). Built by hand from skeletons.
+
+From here on, Claude provides skeletons (signatures, docstrings, numbered TODOs) and spec tests; the
+implementation is written by hand. The 26 tests in `tests/test_proxy_*.py` are the spec and start red.
+
+| Step | File | Spec | Concept |
+| --- | --- | --- | --- |
+| 1 | `src/arl/proxy/sse.py` | `test_proxy_sse.py` (9) | Incremental parsing: events and UTF-8 characters split across chunks |
+| 2 | `src/arl/proxy/record.py` | `test_proxy_record.py` (5) | What a call record holds; arl must not import pulse |
+| 3a | `src/arl/proxy/app.py` header functions | `test_request/response_header_rules` | Hop-by-hop headers, identity encoding |
+| 3b | `src/arl/proxy/app.py` endpoint | `test_proxy_app.py` (rest) | Async I/O, streaming pass-through, errors, record in `finally` |
+| 4 | `scripts/run_proxy.py` | manual | Bind to 127.0.0.1; ANTHROPIC_BASE_URL needs no agent code change |
+| 5 | measurement | manual | Proxy overhead: interleaved direct vs. through the proxy |
+
+Fact checked in the installed SDK (2026-11-26): the Anthropic Python client reads `ANTHROPIC_BASE_URL`
+(precedence: argument > env var > default), so any SDK-based agent can be pointed at the proxy without code.
+
+Log (fill in as you go):
+
+- [x] Step 1 green (2026-11-29): SSE parser, 12/12 (9 tests, one parametrized x4). Review notes:
+  - Lint will fail CI: SIM102 (nested `if`) and FURB188. `value = value.removeprefix(" ")` replaces both
+    lines, and the `separator` check isn't needed (no colon means value is already "").
+  - `data_seen` duplicates `data_lines` (an empty `data:` line still appends ""), so `not data_lines` is enough.
+  - Re-scanning the whole buffer on every feed is O(n^2) for one huge event in tiny chunks (80 KB in
+    16-byte chunks: ~89 ms). Fine for Claude's small events; know where it would bite.
+  - Correct on edge cases beyond the spec: CRLF split across chunks, empty `data:`, a line without a colon.
+  - Lesson: yield to the client BEFORE parsing, so a recorder bug can never break the user's response
+    (failure isolation), and parsing time never delays the bytes.
+- [x] Step 2 green (2026-11-29): CallRecorder + append_jsonl, 5/5, lint clean. Review notes:
+  - Good: UTC timestamp with `Z`, tolerant of non-JSON events, `ensure_ascii=False` + explicit UTF-8.
+  - **The recorder can still raise** on inputs the spec doesn't cover: a `message_delta` without `usage`
+    (KeyError), a JSON array instead of an object (AttributeError), `input_tokens: null` (TypeError). In the
+    proxy, an exception in the recorder would cut the user's stream: use `.get(...) or {}` throughout, check
+    `isinstance(body, dict)`, and `or 0` on token counts. Step 3 also wraps recorder calls in try/except.
+  - **Mid-stream `error` events are ignored.** A stream can return HTTP 200 and then send `event: error`
+    (e.g. overloaded); the record would say status 200, no error. Record its message.
+  - `finish()` returns the recorder's own `tool_calls` list (shared object); return `list(self.tool_calls)`.
+  - Usage parsing is duplicated in `on_event` and `on_json`: one `_read_usage(usage)` helper.
+  - Unused state (`self.status`, `self.total_ms`), `str(...hex)` (already a str), and the leftover
+    `_ = (...)` line can go.
+- [x] Step 3 green (2026-11-29): app.py + record.py `outcome`, 38/38 proxy tests. Review notes:
+  - Good: elapsed time taken BEFORE `yield` (arrival time, not client-consumption time); request bytes
+    forwarded unchanged; observation turned off after the first parser failure while the relay keeps going;
+    `.get()`-safe recorder with `_read_usage`; upstream 4xx/5xx passed through unchanged.
+  - **Bug (shown with a probe): the upstream isn't closed on disconnect under real uvicorn.** Uvicorn 0.55
+    reports ASGI `spec_version` "2.3", so Starlette cancels the task through an anyio cancel scope. The
+    unshielded `await response.aclose()` in relay's `finally` is then cancelled too: the record is written
+    but the upstream stays open, still generating billed tokens. The disconnect test uses spec "2.4"
+    (send raises OSError), a different code path, so it passes. Fix: `with anyio.CancelScope(shield=True):`
+    around the aclose calls. Probe result before/after: upstream_closed False -> True on 2.3.
+  - Lesson: a test that simulates a different server than production tests a different program.
+    Test both disconnect paths (2.3 cancel + 2.4 send-raises).
+  - The wrapper class is needed (Starlette does NOT aclose the body iterator when `send` raises: without
+    it there is no record and no upstream close on 2.4). But only its `finally: aclose()` part does work;
+    the `on_disconnect` receive/send tracking duplicates relay's own `except (CancelledError, GeneratorExit)`.
+    A 7-line wrapper passes all tests + probes.
+  - `outcome` defaults to "completed": an upstream that closes cleanly without `message_stop` is recorded
+    as completed with stop_reason None. Mark completed only on `message_stop`.
+  - Minor: 502 body type `proxy_error` is not an Anthropic error type (use `api_error`); `recorder.error`
+    set and also passed to finish(); `app.state.records` grows forever in a long-running proxy.
+  - Follow-up (2026-11-29 evening): shields added in relay() and the wrapper; outcome now starts as
+    `incomplete` for streams and becomes `completed` only on `message_stop`; 502 type `api_error`.
+    39/39. Probe: upstream closed and exactly one record on both spec 2.3 and 2.4 (aclose on an
+    already-finished generator is a no-op, so no double record).
+  - Closed (2026-11-30): the disconnect test now covers specs 2.3 and 2.4 and asserts upstream closure.
+    The response wrapper was reduced to shielded iterator cleanup; relay handles disconnect outcomes.
+- [x] Step 4 (2026-11-29): PulseAgent (Sonnet 5.5) ran through the proxy with only ANTHROPIC_BASE_URL set.
+  One question, 3 model calls, 3 records:
+  | call | tools asked | ttft ms | total ms | input (uncached / cache read / cache write) | output | stop |
+  |---|---|---|---|---|---|---|
+  | 1 | search_code, find_code | 1344 | 1792 | 4 / 0 / 1368 | 119 | tool_use |
+  | 2 | read_file | 2263 | 2313 | 2 / 1368 / 1358 | 112 | tool_use |
+  | 3 | (answer) | 3681 | 5725 | 2 / 2726 / 402 | 295 | end_turn |
+  - Prompt caching works through the proxy: each call reads the previous call's prefix; uncached input is 2-4 tokens.
+  - TTFT grows 1.3 -> 2.3 -> 3.7 s while input only grows 1.4k -> 3.1k tokens. Prefill of 3k tokens is tens
+    of ms, so the growth is not prompt length. Hypothesis: hidden thinking before the first visible block
+    (call 2: ttft ~ total, the tool call streamed in 50 ms after a 2.2 s silence). Not proven from these records.
+  - My prediction for the first call (cold TLS) can't be seen here: the three calls do different work, so
+    comparing their TTFTs compares different work, not cold vs warm.
+  - Prediction for overhead, written before Step 5: ~1-5 ms/call warm, plus one TLS handshake on the first call.
+  - Gap for M2.2: nothing in the records says these 3 calls are one agent run.
+- [x] Step 5 (2026-11-30): proxy overhead, measured against a local fake upstream (no network), M1 8GB.
+  200 pairs, random order within each pair, 20 warm-up pairs discarded, 200 text deltas. overhead = median of
+  per-pair (proxy - direct) differences.
+  | run | first_byte overhead p50 | total overhead p50 |
+  |---|---|---|
+  | 1 chunk | 1.23 ms | 1.39 ms |
+  | 200 chunks, no gap | 1.24 ms | 4.35 ms |
+  | 200 chunks, 1 ms gap | 3.27 ms | 3.63 ms |
+  - Prediction check: user predicted "<50 ms" (true, by ~40x); I predicted 1-5 ms (true). User's first guess that
+    total overhead would be SMALLER than first-byte overhead with 200 chunks was wrong: total grew by 3.1 ms.
+  - Per-chunk cost (forwarding + SSE parsing) ~= (4.35 - 1.24) / 199 ~= 15 us. Work after `yield` is not free:
+    it delays reading the next chunk. With a 1 ms gap between chunks it hides in idle time: total minus
+    first-byte overhead drops from 3.1 ms to 0.36 ms. Rule: work off the critical path is free only while it is
+    shorter than the idle time it fills.
+  - sse.py's O(n^2) rescanning did not show: each chunk here is about one event, so the buffer stays small.
+    It only bites when chunks are much smaller than events. My Step 1 warning was a worst case, not typical.
+  - Unexplained: first-byte overhead rose from 1.24 to 3.27 ms with the 1 ms gap (direct p50 also rose,
+    0.67 -> 2.51 ms). Not reproduced on Linux (first byte flat across 0/1/5 ms gaps). Hypothesis: macOS
+    idle/wake-up cost when the event loops go idle between chunks. Unverified.
+  - Context: real TTFT through the proxy was 1.3-3.7 s, so ~1.2 ms is under 0.1% of a call.
+  - Resume-safe claim: "Measured the proxy's added latency at ~1.2 ms median to first byte (200 interleaved pairs
+    against a local fake upstream), with ~15 us per streamed chunk."
+- M2.1 DONE.
+
