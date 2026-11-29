@@ -5,8 +5,8 @@ attacks it, and reports accuracy, latency, cost and safety. **PulseAgent**, a sm
 built alongside it as the agent under test.
 
 > **Status:** Phase 1 (PulseAgent) is complete. Phase 2 (ARL's proxy, traces, runner and reports) is in
-> progress. Every number in this README was measured in this repo; see [NOTES.md](NOTES.md) for the raw
-> runs, sample sizes and caveats.
+> progress; the LLM proxy is complete. Every number in this README was measured in this repo; see
+> [NOTES.md](NOTES.md) for the raw runs, sample sizes and caveats.
 
 ---
 
@@ -57,7 +57,7 @@ flowchart LR
 | Retrieval | Function-level chunks, BM25 keyword ranking, local embeddings (bge-small, ~67 MB), reciprocal rank fusion, incremental index | `src/pulse/retrieval/` |
 | Evals | YAML suites, deterministic checks over the answer **and** the trace, offline re-scoring | `src/pulse/evals.py`, `evals/` |
 
-### Next: ARL around any agent (Phase 2, in progress)
+### Next: ARL around any agent (Phase 2, in progress; LLM proxy complete)
 
 ```mermaid
 flowchart LR
@@ -85,6 +85,7 @@ flowchart LR
 | Retrieval recall@1 / MRR | keywords 56% / 0.69 → hybrid 75% / 0.86 | 16 queries |
 | Prompt caching | 75% of input from cache, eval cost **−44%**, pass rate and latency unchanged | 72 runs per setup, A-B-A |
 | Current seed suite (24 cases) | 72/72 on Haiku 5.5 | 3 runs per case |
+| LLM proxy overhead | ~1.2 ms median to first byte; ~15 µs per additional stream chunk | 200 interleaved pairs per run; local fake upstream |
 
 What these numbers do **not** show is listed in NOTES.md, for example: hybrid retrieval did not change
 the agent's pass rate on this small repo, and the seed suite is now saturated.
@@ -267,7 +268,7 @@ uv run python scripts/tool_call_demo.py --model claude-haiku-5-5 --record tests/
 | --- | --- | --- |
 | 0 | Repo, CI, latency baseline | Done |
 | 1 | PulseAgent: tools, boundary, loop, evals, retrieval, caching | Done |
-| 2 | ARL core: LLM proxy, SQLite traces, tool proxy, test runner CLI, HTML report | In progress |
+| 2 | ARL core: LLM proxy, SQLite traces, tool proxy, test runner CLI, HTML report | In progress (LLM proxy done) |
 | 3 | Break, fix, measure: fault injection, security suite, LLM judge, latency experiments, harder evals | Planned |
 | 4 | Observability (OpenTelemetry), cloud benchmark, Docker, demo | Planned |
 
