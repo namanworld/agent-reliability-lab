@@ -22,9 +22,8 @@ DESIGN DECISIONS (the "why" you should be able to defend)
 - One httpx.Client reused for every request: keep-alive connections, like the SDK.
 - 200 pairs by default: enough for a stable median and a rough P95. Not enough for P99
   (needs ~500+ samples), so we don't report it.
-- Results go to stdout only; nothing is recorded (records_path=None), because file writes
-  would add their own cost to the "proxy" path... Ask yourself: does the real proxy pay that
-  cost? (Yes: so a second run WITH --records is a fair extra experiment.)
+- By default, nothing is recorded. `--records` and `--db` opt into JSONL and SQLite writes;
+  run them separately when measuring the extra cost of persistence.
 """
 
 from __future__ import annotations
@@ -99,7 +98,9 @@ def time_one(client: httpx.Client, url: str) -> tuple[float, float]:
 
     with client.stream("POST", url, json=REQUEST, headers=headers) as response:
         if response.status_code != 200:
-            raise RuntimeError(f"Benchmark request returned HTTP {response.status_code}")
+            raise RuntimeError(
+                f"Benchmark request returned HTTP {response.status_code}"
+            )
 
         for chunk in response.iter_raw():
             if chunk and first_byte_ms is None:
@@ -114,14 +115,30 @@ def time_one(client: httpx.Client, url: str) -> tuple[float, float]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Measure the ARL proxy's own overhead.")
+    parser = argparse.ArgumentParser(
+        description="Measure the ARL proxy's own overhead."
+    )
     parser.add_argument("--pairs", type=int, default=200)
     parser.add_argument("--warmup", type=int, default=20)
-    parser.add_argument("--deltas", type=int, default=200, help="text deltas in the fake stream")
-    parser.add_argument("--chunks", type=int, default=1, help="network chunks to split it into")
+    parser.add_argument(
+        "--deltas", type=int, default=200, help="text deltas in the fake stream"
+    )
+    parser.add_argument(
+        "--chunks", type=int, default=1, help="network chunks to split it into"
+    )
     parser.add_argument("--chunk-delay-ms", type=float, default=0.0)
-    parser.add_argument("--records", type=Path, default=None, help="let the proxy write JSONL too")
+    parser.add_argument(
+        "--records", type=Path, default=None, help="let the proxy write JSONL too"
+    )
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--db",
+        type=Path,
+        nargs="?",
+        const=Path("traces/arl.db"),
+        default=None,
+        help="also persist call records to SQLite (default path if specified without one)",
+    )
     args = parser.parse_args()
 
     if args.pairs < 1:
@@ -148,6 +165,7 @@ def main() -> None:
         proxy_app = create_app(
             upstream=f"http://127.0.0.1:{FAKE_PORT}",
             records_path=args.records,
+            db_path=args.db,
         )
         proxy_server = serve_in_thread(proxy_app, PROXY_PORT)
         servers.append(proxy_server)

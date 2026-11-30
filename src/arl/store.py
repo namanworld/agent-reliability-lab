@@ -1,0 +1,263 @@
+"""M2.2: store call records in SQLite and group them into runs.
+
+WHY SQLITE
+One file, no server, in the standard library, and fast enough for millions of rows on a
+laptop. JSONL is fine for appending, but questions like "P95 TTFT per run for the last 20
+runs" need a query language. SQLite gives you SQL without running a database server.
+
+THE DATA MODEL
+    runs   one row per agent run (one agent answering one question). Created the first time
+           a call with that run_id is stored. M2.4's runner will add columns (suite, case).
+    calls  one row per model call (a CallRecord). run_id points at runs, or is NULL when the
+           call came in on plain /v1/messages (unassigned: we don't guess).
+
+    runs(run_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)
+    calls(id TEXT PRIMARY KEY, run_id TEXT REFERENCES runs(run_id), started_at TEXT NOT NULL,
+          model TEXT, stream INTEGER NOT NULL, status INTEGER NOT NULL, outcome TEXT NOT NULL,
+          ttft_ms REAL, total_ms REAL NOT NULL, input_tokens INTEGER,
+          cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
+          output_tokens INTEGER, stop_reason TEXT, tool_calls TEXT NOT NULL, error TEXT)
+    index on calls(run_id, started_at): "all calls of run X in order" is the main query.
+
+SQLITE FACTS THAT BITE (each one has a test)
+1. Parameters, never f-strings. conn.execute("... WHERE run_id = ?", (run_id,)). The value
+   is sent separately from the SQL text, so `x'); DROP TABLE calls;--` is stored as plain
+   data. This is THE defense against SQL injection; input validation is a second layer.
+2. Foreign keys are OFF by default in SQLite, for backward compatibility. Without
+   `PRAGMA foreign_keys = ON` (per connection), REFERENCES is decoration.
+3. `run_id = NULL` is never true in SQL, not even for NULL rows: NULL means "unknown", and
+   unknown = unknown is unknown. Use `run_id IS NULL`, or `run_id IS ?`, which handles both.
+4. WAL mode (`PRAGMA journal_mode = WAL`): readers don't block the writer and vice versa, so
+   a report can read while the proxy writes. `PRAGMA synchronous = NORMAL` is safe with WAL
+   and avoids an fsync per transaction (a crash may lose the last few writes, never corrupt).
+5. Threads: by default a connection refuses to be used from a thread other than the one
+   that created it. The proxy may create the store in one thread and serve in another
+   (measure_proxy.py does exactly that), so open with check_same_thread=False and guard every
+   use with a threading.Lock (a sqlite3 connection is not safe for simultaneous use).
+6. Schema version: store it in `PRAGMA user_version`. When the schema changes later, the code
+   can see which version a file has and migrate it, instead of failing on old files.
+
+A DESIGN DECISION TO DEFEND: WRITES ARE SYNCHRONOUS
+add_call() runs inside the proxy's event loop and blocks it while writing. That's normally a
+mistake in async code. Here, one small insert in WAL mode takes tens of microseconds, against
+~1.2 ms of proxy overhead you measured. Measure it (measure_proxy.py with --db) before moving
+writes to a thread or a queue. Optimize what you have measured, not what you fear.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+
+from arl.proxy.record import CallRecord
+
+SCHEMA_VERSION = 1
+
+
+@dataclass
+class RunSummary:
+    run_id: str
+    created_at: str
+    calls: int
+    first_started_at: str | None
+    total_ms: float  # SUM of the calls' total_ms: "model time" (like CPU time)
+    wall_ms: (
+        float  # first call's start to last call's end: "wall time" (like real time)
+    )
+    input_tokens: int  # sum; NULLs count as 0
+    output_tokens: int  # sum; NULLs count as 0
+    errors: int  # calls whose outcome is not "completed"
+
+
+class TraceStore:
+    """SQLite-backed storage for call records."""
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode = WAL")
+            self._conn.execute("PRAGMA synchronous = NORMAL")
+            self._conn.execute("PRAGMA foreign_keys = ON")
+
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+
+            if version == 0:
+                with self._conn:
+                    self._conn.execute(
+                        """
+                        CREATE TABLE runs (
+                            run_id TEXT PRIMARY KEY,
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        CREATE TABLE calls (
+                            id TEXT PRIMARY KEY,
+                            run_id TEXT REFERENCES runs(run_id),
+                            started_at TEXT NOT NULL,
+                            model TEXT,
+                            stream INTEGER NOT NULL,
+                            status INTEGER NOT NULL,
+                            outcome TEXT NOT NULL,
+                            ttft_ms REAL,
+                            total_ms REAL NOT NULL,
+                            input_tokens INTEGER,
+                            cache_read_tokens INTEGER NOT NULL,
+                            cache_write_tokens INTEGER NOT NULL,
+                            output_tokens INTEGER,
+                            stop_reason TEXT,
+                            tool_calls TEXT NOT NULL,
+                            error TEXT
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX idx_calls_run_started_at "
+                        "ON calls (run_id, started_at)"
+                    )
+                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                self._conn.close()
+                raise RuntimeError(
+                    f"Unsupported database schema version {version}; "
+                    f"this code supports version {SCHEMA_VERSION}"
+                )
+
+    def add_call(self, record: CallRecord) -> None:
+        with self._lock, self._conn:
+            if record.run_id is not None:
+                self._conn.execute(
+                    """
+                        INSERT OR IGNORE INTO runs (run_id, created_at)
+                        VALUES (?, ?)
+                        """,
+                    (record.run_id, record.started_at),
+                )
+
+            self._conn.execute(
+                """
+                    INSERT INTO calls (
+                        id, run_id, started_at, model, stream, status, outcome,
+                        ttft_ms, total_ms, input_tokens, cache_read_tokens,
+                        cache_write_tokens, output_tokens, stop_reason,
+                        tool_calls, error
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                (
+                    record.id,
+                    record.run_id,
+                    record.started_at,
+                    record.model,
+                    int(record.stream),
+                    record.status,
+                    record.outcome,
+                    record.ttft_ms,
+                    record.total_ms,
+                    record.input_tokens,
+                    record.cache_read_tokens,
+                    record.cache_write_tokens,
+                    record.output_tokens,
+                    record.stop_reason,
+                    json.dumps(record.tool_calls, ensure_ascii=False),
+                    record.error,
+                ),
+            )
+
+    def calls_for_run(self, run_id: str | None) -> list[CallRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, run_id, started_at, model, stream, status, outcome,
+                       ttft_ms, total_ms, input_tokens, cache_read_tokens,
+                       cache_write_tokens, output_tokens, stop_reason,
+                       tool_calls, error
+                FROM calls
+                WHERE run_id IS ?
+                ORDER BY started_at, rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            CallRecord(
+                id=row["id"],
+                run_id=row["run_id"],
+                started_at=row["started_at"],
+                model=row["model"],
+                stream=bool(row["stream"]),
+                status=row["status"],
+                outcome=row["outcome"],
+                ttft_ms=row["ttft_ms"],
+                total_ms=row["total_ms"],
+                input_tokens=row["input_tokens"],
+                cache_read_tokens=row["cache_read_tokens"],
+                cache_write_tokens=row["cache_write_tokens"],
+                output_tokens=row["output_tokens"],
+                stop_reason=row["stop_reason"],
+                tool_calls=json.loads(row["tool_calls"]),
+                error=row["error"],
+            )
+            for row in rows
+        ]
+
+    def runs(self, limit: int = 50) -> list[RunSummary]:
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    r.run_id,
+                    r.created_at,
+                    COUNT(c.id) AS calls,
+                    MIN(c.started_at) AS first_started_at,
+                    COALESCE(SUM(c.total_ms), 0.0) AS total_ms,
+                    COALESCE(SUM(c.input_tokens), 0) AS input_tokens,
+                    COALESCE(SUM(c.output_tokens), 0) AS output_tokens,
+                    COALESCE(
+                        MAX(julianday(c.started_at) * 86400000.0 + c.total_ms)
+                        - MIN(julianday(c.started_at) * 86400000.0),
+                        0.0
+                    ) AS wall_ms,
+                    COALESCE(
+                        SUM(CASE WHEN c.outcome != 'completed' THEN 1 ELSE 0 END),
+                        0
+                    ) AS errors
+                FROM runs AS r
+                LEFT JOIN calls AS c ON c.run_id = r.run_id
+                GROUP BY r.run_id, r.created_at
+                ORDER BY r.run_id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+        return [
+            RunSummary(
+                run_id=row["run_id"],
+                created_at=row["created_at"],
+                calls=row["calls"],
+                first_started_at=row["first_started_at"],
+                total_ms=row["total_ms"],
+                wall_ms=row["wall_ms"],
+                input_tokens=row["input_tokens"],
+                output_tokens=row["output_tokens"],
+                errors=row["errors"],
+            )
+            for row in rows
+        ]
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()

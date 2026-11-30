@@ -849,3 +849,66 @@ Log (fill in as you go):
     against a local fake upstream), with ~15 us per streamed chunk."
 - M2.1 DONE.
 
+## M2.2 Trace store (SQLite + runs) — in progress. Skeletons + spec tests by Claude, implementation by hand.
+
+Design decisions (2026-11-30):
+- A run = one agent answering one question. Grouping is EXPLICIT: the runner starts each agent with
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:8787/runs/<ULID>`. Verified in SDK 2.14 that the base-URL path is kept
+  (also when set by the env var), so calls arrive at /runs/<ULID>/v1/messages with no agent code change.
+  Rejected: time windows (break with concurrent runs, split on slow tools) and conversation-prefix chaining
+  (breaks when the agent trims history, which PulseAgent does; Phase 3 option for traffic ARL didn't launch).
+  Header (x-arl-run-id) rejected: the SDK has no env var for custom headers, so it needs agent code changes.
+- Plain /v1/messages = run_id NULL (unassigned). Never guess: a wrong grouping silently corrupts every per-run metric.
+- run_id must be a canonical ULID (26 chars, Crockford base32, uppercase, first char 0-7). Allowlist via
+  re.fullmatch (the `$` trailing-newline trap; `\d` matches Unicode digits). Invalid -> 400
+  invalid_request_error, nothing forwarded or recorded, bad value never echoed back. Reject, don't clean up
+  (cleaning merges different IDs).
+- Defense in depth: validate input (allowlist) -> `?` parameters in SQL -> escape output in the M2.5 report.
+- SQLite: WAL + synchronous=NORMAL, foreign_keys=ON (off by default), user_version as schema version,
+  `IS ?` for NULL-safe matching, one connection + lock with check_same_thread=False.
+- Writes stay synchronous inside the event loop: one insert measured ~13 us p50 / 61 us p99 (reference
+  implementation, cloud Linux) vs ~1.2 ms proxy overhead. To re-measure on the M1 with measure_proxy --db.
+
+| Step | File | Spec |
+| --- | --- | --- |
+| 1 | `src/arl/ids.py` | `tests/test_ids.py` |
+| 2 | `src/arl/proxy/record.py`: `run_id` field + recorder arg | existing tests + `test_store.py` imports |
+| 3 | `src/arl/store.py` | `tests/test_store.py` |
+| 4 | `src/arl/proxy/app.py`: `/runs/{run_id}/v1/messages`, `db_path` | `tests/test_proxy_runs.py` |
+| 5 | `run_proxy.py --db`, `measure_proxy.py --db`, real PulseAgent run with a ULID base URL | manual |
+
+Model time vs wall time (2026-11-30, added to the spec: RunSummary.wall_ms + 2 tests):
+- SUM(total_ms) is "model time", like CPU time. It leaves out the gaps between calls (tool execution, the
+  agent's own code), so it's usually smaller than what the user waited.
+- wall_ms = last call's end - first call's start, like `real` in `time`. With overlapping calls (parallel
+  calls, subagents) the sum counts the overlap twice and EXCEEDS wall time (same as user+sys > real).
+- Needs started_at with milliseconds ("...T10:00:01.234Z"): with 1-second resolution, the Step 4 run's
+  gaps can't be computed (call 2 "started" 14:02:27 + 2.3 s = 14:02:29.3, after call 3 "started" 14:02:29).
+- Review of the user's record.py change: run_id is passed to finish(), which app.py calls in several places.
+  Missing it in one place silently stores NULL (= mis-grouped). Set it once in the constructor instead.
+
+Review of Steps 1-4 (2026-11-30): 235/235 tests pass. store.py is clean: `?` everywhere, `IS ?`, one
+aggregate query with LEFT JOIN + COALESCE, sqlite3.Row for readable column access, explicit `int(stream)`.
+- **Bug: a storage failure breaks the agent's call.** keep() calls store.add_call() without try/except (the
+  JSONL path only catches OSError; sqlite3 errors are not OSError). Probe with add_call raising
+  "database is locked": both the streamed and non-streamed call fail on the client although Anthropic
+  answered. Under uvicorn: non-stream -> 500, and the SDK retries 5xx by default, so one failed INSERT can
+  cost 2-3 paid model calls. Streamed -> the connection is cut after the body. Fix: catch Exception in
+  keep(), log it, carry on; add a test that monkeypatches add_call to raise.
+  Same principle as M2.1: observation must never break the observed path.
+- Not done yet from the last review: started_at still has 1-second resolution (so wall_ms is off by up to
+  ~1 s on real data), and run_id is still passed to finish() in 4 places instead of the constructor.
+- Unused `time` import in store.py (ruff F401).
+- All fixed (2026-11-30): run_id set in the constructor, started_at in ms, keep() catches storage errors
+  (with a test), `--db` in run_proxy.py.
+
+Step 5, real run (2026-11-30): PulseAgent, Sonnet 5.5, run 01M8P8ZE4Z6GKBXEY0KF5Z71RJ, "What does percentile do?"
+  3 calls, model time 6352 ms, wall time 6444 ms, input 7145 tokens, output 529, errors 0.
+- Time between model calls (2 gaps, tools + agent code) = 91 ms, 1.4% of the run window: this run is
+  model-bound. Cutting tool time would save almost nothing; fewer or faster model calls would.
+- wall_ms only covers first call start -> last call end. Agent start-up (imports, embedding model load,
+  index warm-up) happens BEFORE the first call, so the proxy can't see it. Each layer sees only its own
+  window: the user's full wait needs the process-level timer in M2.4's runner.
+- wall_ms = 6443.5625: julianday() is a float in days, so ms values come out in ~0.04 ms steps. Harmless.
+- M2.2 DONE.
+
