@@ -32,6 +32,12 @@ from pathlib import Path
 from typing import Literal
 
 from arl.proxy.sse import SSEEvent
+from arl.proxy.tools import (
+    ToolUse,
+    ToolUseAssembler,
+    new_tool_results,
+    tool_uses_from_message,
+)
 
 CallOutcome = Literal["completed", "incomplete", "client_disconnected", "upstream_error"]
 
@@ -89,7 +95,7 @@ class CallRecorder:
             .replace("+00:00", "Z")
         )
         self.run_id = run_id
-
+        self._assembler = ToolUseAssembler()
         self.ttft_ms: float | None = None
         self.input_tokens: int | None = None
         self.cache_read_tokens = 0
@@ -97,8 +103,10 @@ class CallRecorder:
         self.output_tokens: int | None = None
         self.stop_reason: str | None = None
         self.tool_calls: list[str] = []
+        self.tool_results = new_tool_results(request_body)
         self.error: str | None = None
         self.outcome: CallOutcome = "incomplete" if stream else "completed"
+        self._json_uses: list[ToolUse] = []
 
     def on_event(self, event: SSEEvent, elapsed_ms: float) -> None:
         try:
@@ -109,6 +117,7 @@ class CallRecorder:
         if not isinstance(body, dict):
             return
 
+        self._assembler.on_event(body)
         event_type = body.get("type")
 
         if event_type == "message_start":
@@ -166,6 +175,8 @@ class CallRecorder:
         if not isinstance(body, dict):
             return
 
+        self._json_uses = tool_uses_from_message(body)
+
         input_tokens, cache_read, cache_write, output = _read_usage(body.get("usage"))
         self.input_tokens = input_tokens
         self.cache_read_tokens = cache_read
@@ -185,6 +196,11 @@ class CallRecorder:
                 name = item.get("name")
                 if isinstance(name, str) and name:
                     self.tool_calls.append(name)
+
+    def tool_uses(self) -> list[ToolUse]:
+        if self.stream:
+            return self._assembler.finish()
+        return list(self._json_uses)
 
     def finish(
         self,
