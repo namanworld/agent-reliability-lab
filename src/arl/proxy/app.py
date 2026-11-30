@@ -3,12 +3,14 @@
     agent ──POST /v1/messages──► this app ──same request──► upstream (api.anthropic.com)
           ◄──same bytes─────────          ◄──response─────
                                     │
-                                    └─ CallRecorder -> app.state.records (+ JSONL file)
+                                    └─ CallRecorder -> memory (+ optional JSONL / SQLite)
 
 HOW AN AGENT USES IT
 The Anthropic SDK sends requests to `{base_url}/v1/messages` and reads the base URL from
 the ANTHROPIC_BASE_URL environment variable. So pointing ANY Anthropic-SDK agent at the
 proxy needs no code change:   ANTHROPIC_BASE_URL=http://127.0.0.1:8787
+To group calls into a run, append `/runs/<ULID>` to that base URL. Plain `/v1/messages`
+calls are stored without a run assignment.
 
 KEY CONCEPTS (each one has a test)
 1. Async I/O. While one call waits on the network, the server must keep serving others.
@@ -30,12 +32,12 @@ KEY CONCEPTS (each one has a test)
    record the exception class. An SSE error after 200 headers keeps status 200.
 5. Outcomes. Records distinguish completed calls, incomplete streams, client disconnects,
    and upstream errors; status always reflects the HTTP code the client received.
-6. Security. The API key passes through to upstream but is never stored: CallRecord has
+6. Persistence. Calls are kept in memory, optionally appended to JSONL, and optionally
+   stored in SQLite when `db_path` is provided.
+7. Security. The API key passes through to upstream but is never stored: CallRecord has
    no header fields at all. The server binds to 127.0.0.1 only (see run_proxy.py).
 
-YOUR TASK
-Implement the two header functions and the /v1/messages endpoint.
-Run:  uv run pytest tests/test_proxy_app.py -v
+Run: `uv run pytest tests/test_proxy_app.py tests/test_proxy_runs.py -v`
 """
 
 from __future__ import annotations
@@ -53,8 +55,10 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from arl.ids import is_ulid
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
+from arl.store import TraceStore
 
 # Headers that describe a single network hop, never forwarded (RFC 9110, section 7.6.1).
 HOP_BY_HOP = {
@@ -94,13 +98,21 @@ def create_app(
     upstream: str = "https://api.anthropic.com",
     records_path: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,  # tests pass a fake upstream here
+    db_path: Path | None = None,
 ) -> FastAPI:
     client = httpx.AsyncClient(base_url=upstream, transport=transport, timeout=UPSTREAM_TIMEOUT)
+    store = TraceStore(db_path) if db_path is not None else None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        yield  # the server runs here
-        await client.aclose()  # on shutdown: close pooled connections
+        try:
+            yield  # the server runs here
+        finally:
+            try:
+                await client.aclose()  # on shutdown: close pooled connections
+            finally:
+                if store is not None:
+                    store.close()
 
     app = FastAPI(title="ARL LLM proxy", lifespan=lifespan)
     app.state.records: list[CallRecord] = []
@@ -108,6 +120,11 @@ def create_app(
     def keep(record: CallRecord) -> None:
         """Store a finished record in memory (tests read it) and in the JSONL file if set."""
         app.state.records.append(record)
+        if store is not None:
+            try:
+                store.add_call(record)
+            except Exception:
+                logger.exception("Could not persist proxy call record to SQLite")
         if records_path is not None:
             try:
                 append_jsonl(records_path, record)
@@ -118,8 +135,7 @@ def create_app(
     async def healthz() -> dict:
         return {"ok": True, "upstream": upstream}
 
-    @app.post("/v1/messages")
-    async def messages(request: Request):
+    async def forward(request: Request, run_id: str | None):
         t0 = time.perf_counter()
         body = await request.body()
         try:
@@ -130,7 +146,7 @@ def create_app(
             parsed = {}
 
         stream = bool(parsed.get("stream"))
-        recorder = CallRecorder(parsed, stream=stream)
+        recorder = CallRecorder(parsed, stream=stream, run_id=run_id)
         try:
             upstream_request = client.build_request(
                 "POST",
@@ -254,5 +270,24 @@ def create_app(
             status_code=response.status_code,
             headers=forward_response_headers(response.headers),
         )
+
+    @app.post("/v1/messages")
+    async def messages(request: Request):
+        return await forward(request, None)
+
+    @app.post("/runs/{run_id}/v1/messages")
+    async def run_messages(run_id: str, request: Request):
+        if not is_ulid(run_id):
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "Invalid run ID",
+                    },
+                },
+                status_code=400,
+            )
+        return await forward(request, run_id)
 
     return app

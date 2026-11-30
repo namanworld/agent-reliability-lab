@@ -68,6 +68,7 @@ def main() -> None:
         type=Path,
         default=Path("traces/proxy_calls.jsonl"),
     )
+    parser.add_argument("--db", type=Path, default=Path("traces/arl.db"))
     args = parser.parse_args()
 
     try:
@@ -76,7 +77,7 @@ def main() -> None:
         parser.error(str(exc))
 
     warn_if_non_loopback(args.host)
-    app = create_app(upstream=args.upstream, records_path=args.records)
+    app = create_app(upstream=args.upstream, records_path=args.records, db_path=args.db)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

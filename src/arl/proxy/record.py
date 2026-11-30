@@ -20,17 +20,14 @@ DEFINITIONS (same as Phase 1, so numbers stay comparable)
   output_tokens  from the final message_delta's usage
   tool_calls     names of tool_use blocks, in order
   outcome        completed, incomplete, client_disconnected, or upstream_error
-
-YOUR TASK
-Implement CallRecorder and append_jsonl. Run:  uv run pytest tests/test_proxy_record.py -v
 """
 
 from __future__ import annotations
 
 import json
-import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -63,7 +60,7 @@ def _read_usage(usage: object) -> tuple[int, int, int, int | None]:
 @dataclass
 class CallRecord:
     id: str  # uuid4 hex, unique per call
-    started_at: str  # wall-clock time the call began, ISO 8601
+    started_at: str  # UTC wall-clock time the call began, ISO 8601 milliseconds
     model: str | None
     stream: bool
     status: int  # HTTP status returned by the API (or 502 if unreachable)
@@ -77,15 +74,21 @@ class CallRecord:
     stop_reason: str | None
     tool_calls: list[str] = field(default_factory=list)
     error: str | None = None  # upstream error type or proxy exception class name
+    run_id: str | None = None
 
 
 class CallRecorder:
     """Collects facts about one call as its events pass through, then builds a CallRecord."""
 
-    def __init__(self, request_body: dict, stream: bool):
+    def __init__(self, request_body: dict, stream: bool, run_id: str | None = None):
         self.model = request_body.get("model")
         self.stream = stream
-        self.started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.started_at = (
+            datetime.now(UTC)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+        self.run_id = run_id
 
         self.ttft_ms: float | None = None
         self.input_tokens: int | None = None
@@ -183,7 +186,12 @@ class CallRecorder:
                 if isinstance(name, str) and name:
                     self.tool_calls.append(name)
 
-    def finish(self, status: int, total_ms: float, error: str | None = None) -> CallRecord:
+    def finish(
+        self,
+        status: int,
+        total_ms: float,
+        error: str | None = None,
+    ) -> CallRecord:
         return CallRecord(
             id=uuid.uuid4().hex,
             started_at=self.started_at,
@@ -200,6 +208,7 @@ class CallRecorder:
             stop_reason=self.stop_reason,
             tool_calls=list(self.tool_calls),
             error=self.error or error,
+            run_id=self.run_id,
         )
 
 

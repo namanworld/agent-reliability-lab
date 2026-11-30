@@ -1,6 +1,7 @@
 """Spec for building a call record (src/arl/proxy/record.py). Make these pass."""
 
 import json
+import re
 
 from proxy_fixtures import API_KEY, NON_STREAM_BODY, REQUEST, STREAM_BYTES
 
@@ -49,6 +50,20 @@ def test_non_streamed_call_summary():
 def test_records_get_unique_ids_and_a_start_time():
     a, b = record_from_stream(), record_from_stream()
     assert a.id != b.id and a.started_at
+
+
+def test_started_at_has_millisecond_precision():
+    rec = CallRecorder(REQUEST, stream=False)
+    assert re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z",
+        rec.started_at,
+    )
+
+
+def test_run_id_is_captured_when_recorder_is_created():
+    run_id = "01JDQ0000000000000000000AA"
+    rec = CallRecorder(REQUEST, stream=False, run_id=run_id)
+    assert rec.finish(status=200, total_ms=1.0).run_id == run_id
 
 
 def test_append_jsonl_writes_one_json_line_per_record(tmp_path):
