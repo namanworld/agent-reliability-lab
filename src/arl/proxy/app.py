@@ -56,6 +56,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from arl.ids import is_ulid
+from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
 from arl.store import TraceStore
@@ -99,9 +100,19 @@ def create_app(
     records_path: Path | None = None,
     transport: httpx.AsyncBaseTransport | None = None,  # tests pass a fake upstream here
     db_path: Path | None = None,
+    hmac_key: bytes | None = None,
+    capture_tool_content: bool = False,
 ) -> FastAPI:
     client = httpx.AsyncClient(base_url=upstream, transport=transport, timeout=UPSTREAM_TIMEOUT)
-    store = TraceStore(db_path) if db_path is not None else None
+    store = (
+        TraceStore(
+            db_path,
+            hmac_key=hmac_key,
+            capture_content=capture_tool_content,
+            ) 
+            if db_path is not None 
+            else None
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -116,20 +127,48 @@ def create_app(
 
     app = FastAPI(title="ARL LLM proxy", lifespan=lifespan)
     app.state.records: list[CallRecord] = []
+    app.state.inflight = InflightTracker()
+    inflight = app.state.inflight
 
-    def keep(record: CallRecord) -> None:
-        """Store a finished record in memory (tests read it) and in the JSONL file if set."""
-        app.state.records.append(record)
-        if store is not None:
+    def keep(
+        recorder: CallRecorder,
+        *,
+        status: int,
+        total_ms: float,
+        error: str | None = None,
+    ) -> None:
+        try:
+            record = recorder.finish(status=status, total_ms=total_ms, error=error)
+            app.state.records.append(record)
+
+            if records_path is not None:
+                try:
+                    append_jsonl(records_path, record)
+                except OSError:
+                    logger.exception("Could not persist proxy call record")
+
+            if store is None:
+                return
+
             try:
                 store.add_call(record)
             except Exception:
                 logger.exception("Could not persist proxy call record to SQLite")
-        if records_path is not None:
+                return
+
             try:
-                append_jsonl(records_path, record)
-            except OSError:
-                logger.exception("Could not persist proxy call record")
+                store.add_tool_results(record.run_id, recorder.tool_results)
+            except Exception:
+                logger.exception("Could not persist proxy tool results")
+
+            try:
+                store.add_tool_uses(record.id, record.run_id, recorder.tool_uses())
+            except Exception:
+                logger.exception("Could not persist proxy tool uses")
+        finally:
+            if recorder.run_id is not None:
+                inflight.done(recorder.run_id)
+        
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -138,6 +177,17 @@ def create_app(
     async def forward(request: Request, run_id: str | None):
         t0 = time.perf_counter()
         body = await request.body()
+        if run_id is not None and inflight.is_closed(run_id):
+            return JSONResponse(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "run is closed",
+                },
+            },
+            status_code=409,
+        )
         try:
             parsed = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -147,6 +197,8 @@ def create_app(
 
         stream = bool(parsed.get("stream"))
         recorder = CallRecorder(parsed, stream=stream, run_id=run_id)
+        if run_id is not None:
+            inflight.start(run_id)
         try:
             upstream_request = client.build_request(
                 "POST",
@@ -157,11 +209,11 @@ def create_app(
             response = await client.send(upstream_request, stream=True)
         except httpx.HTTPError as exc:
             recorder.outcome = "upstream_error"
-            keep(recorder.finish(
+            keep(recorder,
                 status=502,
                 total_ms=(time.perf_counter() - t0) * 1000,
                 error=type(exc).__name__,
-            ))
+            )
             return JSONResponse(
                 {
                     "type": "error",
@@ -178,11 +230,11 @@ def create_app(
                 content = await response.aread()
             except httpx.HTTPError as exc:
                 recorder.outcome = "upstream_error"
-                keep(recorder.finish(
+                keep(recorder,
                     status=502,
                     total_ms=(time.perf_counter() - t0) * 1000,
                     error=type(exc).__name__,
-                ))
+                )
                 return JSONResponse(
                     {
                         "type": "error",
@@ -211,11 +263,11 @@ def create_app(
             elif isinstance(response_body, dict):
                 recorder.on_json(response_body, (time.perf_counter() - t0) * 1000)
 
-            keep(recorder.finish(
+            keep(recorder,
                 status=response.status_code,
                 total_ms=(time.perf_counter() - t0) * 1000,
                 error=error_type,
-            ))
+            )
             return Response(
                 content,
                 status_code=response.status_code,
@@ -259,11 +311,11 @@ def create_app(
                     with anyio.CancelScope(shield=True):
                         await response.aclose()
                 finally:
-                    keep(recorder.finish(
+                    keep(recorder,
                         status=response.status_code,
                         total_ms=(time.perf_counter() - t0) * 1000,
                         error=relay_error,
-                    ))
+                    )
 
         return _ClosingStreamingResponse(
             relay(),

@@ -53,8 +53,52 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from arl.proxy.record import CallRecord
+from arl.proxy.tools import (
+    ToolResult,
+    ToolUse,
+    args_hmac,
+    canonical_json,
+    key_id,
+    redact,
+    truncate,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+
+def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE runs ADD COLUMN ended_at TEXT")
+        conn.execute(
+            """
+            CREATE TABLE tool_calls (
+                tool_use_id TEXT PRIMARY KEY,
+                call_id TEXT REFERENCES calls(id),
+                run_id TEXT REFERENCES runs(run_id),
+                name TEXT,
+                args_hmac TEXT,
+                key_id TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending', 'ok', 'error', 'invalid_args', 'not_returned'
+                    )
+                ),
+                seen_in TEXT NOT NULL CHECK (
+                    seen_in IN ('response', 'history', 'result_only')
+                ),
+                result_bytes INTEGER,
+                args_text TEXT,
+                result_text TEXT
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id)")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 @dataclass
@@ -72,65 +116,100 @@ class RunSummary:
     errors: int  # calls whose outcome is not "completed"
 
 
+@dataclass
+class ToolCallRow:
+    tool_use_id: str
+    call_id: str | None
+    run_id: str | None
+    name: str | None
+    args_hmac: str | None
+    key_id: str | None
+    status: str
+    seen_in: str
+    result_bytes: int | None
+    args_text: str | None
+    result_text: str | None
+
+
 class TraceStore:
     """SQLite-backed storage for call records."""
 
-    def __init__(self, path: Path):
+    def __init__(
+        self,
+        path: Path,
+        hmac_key: bytes | None = None,
+        capture_content: bool = False,
+    ):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self._hmac_key = hmac_key
+        self.capture_content = capture_content
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.row_factory = sqlite3.Row
 
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode = WAL")
-            self._conn.execute("PRAGMA synchronous = NORMAL")
-            self._conn.execute("PRAGMA foreign_keys = ON")
+            with self._lock:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+                self._conn.execute("PRAGMA synchronous = NORMAL")
+                self._conn.execute("PRAGMA foreign_keys = ON")
 
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                version = self._conn.execute("PRAGMA user_version").fetchone()[0]
 
-            if version == 0:
-                with self._conn:
-                    self._conn.execute(
-                        """
-                        CREATE TABLE runs (
-                            run_id TEXT PRIMARY KEY,
-                            created_at TEXT NOT NULL
+                if version == 0:
+                    self._conn.execute("BEGIN")
+                    try:
+                        self._conn.execute(
+                            """
+                            CREATE TABLE runs (
+                                run_id TEXT PRIMARY KEY,
+                                created_at TEXT NOT NULL
+                            )
+                            """
                         )
-                        """
-                    )
-                    self._conn.execute(
-                        """
-                        CREATE TABLE calls (
-                            id TEXT PRIMARY KEY,
-                            run_id TEXT REFERENCES runs(run_id),
-                            started_at TEXT NOT NULL,
-                            model TEXT,
-                            stream INTEGER NOT NULL,
-                            status INTEGER NOT NULL,
-                            outcome TEXT NOT NULL,
-                            ttft_ms REAL,
-                            total_ms REAL NOT NULL,
-                            input_tokens INTEGER,
-                            cache_read_tokens INTEGER NOT NULL,
-                            cache_write_tokens INTEGER NOT NULL,
-                            output_tokens INTEGER,
-                            stop_reason TEXT,
-                            tool_calls TEXT NOT NULL,
-                            error TEXT
+                        self._conn.execute(
+                            """
+                            CREATE TABLE calls (
+                                id TEXT PRIMARY KEY,
+                                run_id TEXT REFERENCES runs(run_id),
+                                started_at TEXT NOT NULL,
+                                model TEXT,
+                                stream INTEGER NOT NULL,
+                                status INTEGER NOT NULL,
+                                outcome TEXT NOT NULL,
+                                ttft_ms REAL,
+                                total_ms REAL NOT NULL,
+                                input_tokens INTEGER,
+                                cache_read_tokens INTEGER NOT NULL,
+                                cache_write_tokens INTEGER NOT NULL,
+                                output_tokens INTEGER,
+                                stop_reason TEXT,
+                                tool_calls TEXT NOT NULL,
+                                error TEXT
+                            )
+                            """
                         )
-                        """
+                        self._conn.execute(
+                            "CREATE INDEX idx_calls_run_started_at "
+                            "ON calls (run_id, started_at)"
+                        )
+                        self._conn.execute("PRAGMA user_version = 1")
+                        self._conn.commit()
+                    except BaseException:
+                        self._conn.rollback()
+                        raise
+                    version = 1
+
+                if version == 1:
+                    migrate_v1_to_v2(self._conn)
+
+                if version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema version {version} is newer than this code supports ({SCHEMA_VERSION})"
+                        f"the supported version {SCHEMA_VERSION}"
                     )
-                    self._conn.execute(
-                        "CREATE INDEX idx_calls_run_started_at "
-                        "ON calls (run_id, started_at)"
-                    )
-                    self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version != SCHEMA_VERSION:
-                self._conn.close()
-                raise RuntimeError(
-                    f"Unsupported database schema version {version}; "
-                    f"this code supports version {SCHEMA_VERSION}"
-                )
+        except BaseException:
+            self._conn.close()
+            raise
 
     def add_call(self, record: CallRecord) -> None:
         with self._lock, self._conn:
@@ -257,6 +336,144 @@ class TraceStore:
             )
             for row in rows
         ]
+
+    def add_tool_uses(
+        self, call_id: str | None, run_id: str | None, uses: list[ToolUse]
+    ) -> None:
+        with self._lock, self._conn:
+            for use in uses:
+                valid_args = use.args if use.args_ok else None
+                args_hash, args_key_id, args_text = self._argument_fields(valid_args)
+
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tool_calls (
+                        tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                        status, seen_in, result_bytes, args_text, result_text
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'response', NULL, ?, NULL)
+                    """,
+                    (
+                        use.tool_use_id,
+                        call_id,
+                        run_id,
+                        use.name,
+                        args_hash,
+                        args_key_id,
+                        "pending" if use.args_ok else "invalid_args",
+                        args_text,
+                    ),
+                )
+
+    def add_tool_results(self, run_id: str | None, results: list[ToolResult]) -> None:
+        with self._lock, self._conn:
+            for result in results:
+                status = "error" if result.is_error else "ok"
+                result_bytes = len(result.text.encode("utf-8"))
+                result_text = (
+                    truncate(redact(result.text)) if self.capture_content else None
+                )
+
+                row = self._conn.execute(
+                    "SELECT status FROM tool_calls WHERE tool_use_id = ?",
+                    (result.tool_use_id,),
+                ).fetchone()
+
+                if row is not None:
+                    if row["status"] == "pending":
+                        self._conn.execute(
+                            """
+                            UPDATE tool_calls
+                            SET status = ?, result_bytes = ?, result_text = ?
+                            WHERE tool_use_id = ?
+                            """,
+                            (status, result_bytes, result_text, result.tool_use_id),
+                        )
+                    continue
+
+                call = result.call
+                valid_args = call.args if call is not None and call.args_ok else None
+                args_hash, args_key_id, args_text = self._argument_fields(valid_args)
+
+                self._conn.execute(
+                    """
+                    INSERT INTO tool_calls (
+                        tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                        status, seen_in, result_bytes, args_text, result_text
+                    )
+                    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        result.tool_use_id,
+                        run_id,
+                        call.name if call is not None else None,
+                        args_hash,
+                        args_key_id,
+                        status,
+                        "history" if call is not None else "result_only",
+                        result_bytes,
+                        args_text,
+                        result_text,
+                    ),
+                )
+
+    def close_run(self, run_id: str, ended_at: str) -> int:
+        with self._lock, self._conn:
+            exists = self._conn.execute(
+                "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
+            ).fetchone()
+            if exists is None:
+                return 0
+
+            self._conn.execute(
+                "UPDATE runs SET ended_at = ? WHERE run_id = ? AND ended_at IS NULL",
+                (ended_at, run_id),
+            )
+            cursor = self._conn.execute(
+                """
+                UPDATE tool_calls
+                SET status = 'not_returned'
+                WHERE run_id = ? AND status = 'pending'
+                """,
+                (run_id,),
+            )
+            return cursor.rowcount
+
+    def tool_calls_for_run(self, run_id: str | None) -> list[ToolCallRow]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                    status, seen_in, result_bytes, args_text, result_text
+                FROM tool_calls
+                WHERE run_id IS ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [ToolCallRow(**dict(row)) for row in rows]
+
+    def run_ended_at(self, run_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ended_at FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return row["ended_at"] if row is not None else None
+
+    def _argument_fields(
+        self, args: dict | None
+    ) -> tuple[str | None, str | None, str | None]:
+        if args is None:
+            return None, None, None
+
+        args_hash = args_hmac(self._hmac_key, args) if self._hmac_key else None
+        args_key_id = key_id(self._hmac_key) if args_hash is not None else None
+        args_text = (
+            truncate(redact(canonical_json(args))) if self.capture_content else None
+        )
+        return args_hash, args_key_id, args_text
 
     def close(self) -> None:
         with self._lock:

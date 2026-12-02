@@ -912,3 +912,113 @@ Step 5, real run (2026-11-30): PulseAgent, Sonnet 5.5, run 01M8P8ZE4Z6GKBXEY0KF5
 - wall_ms = 6443.5625: julianday() is a float in days, so ms values come out in ~0.04 ms steps. Harmless.
 - M2.2 DONE.
 
+## M2.3 Tool calls — in progress. Skeletons + spec tests by Claude, implementation by hand.
+
+Design decisions (2026-11-30):
+- Two layers. A (now): PASSIVE, inside the LLM proxy. tool_use blocks come in the response, tool_result
+  blocks in the next request, so any agent's tool calls are visible with no code change. B (later): an
+  ACTIVE tool proxy (MCP or an in-process wrapper) for blocking calls and injecting tool faults.
+- Why A can't block: chunks are forwarded first and parsed after (M2.1), so the agent has the complete
+  tool call before the proxy has assembled its arguments. A detects attacks; only B can prevent them.
+- A can't see what a tool really did (side effects), only the result as the agent reported it (PulseAgent
+  redacts and truncates). Tool time from traffic is an upper bound (includes the agent's own code).
+- Arguments arrive as input_json_delta pieces split anywhere: join per block index, parse at content_block_stop.
+- Storage policy: default = name, id, HMAC-SHA256 of canonical JSON args, key id, status, result size,
+  NO content. Opt-in (--capture-tool-content) = also args + result, redacted and truncated to 2 KB.
+  HMAC, not SHA-256: paths are guessable, so a plain hash is a lookup table. Key outside the DB
+  (ARL_HMAC_KEY or a 0600 key file created with os.open(..., O_EXCL, 0o600), never chmod after).
+  Key id (8 hex of SHA-256(key)) stored with hashes so rotations stay explainable. Redaction is best-effort,
+  which is why content is opt-in. ARL keeps its own patterns (no import from pulse).
+- Statuses: pending (seen, no result yet) / ok / error / invalid_args / not_returned. not_returned is
+  set only by close_run() from the M2.4 runner, which sees the agent exit. No timeouts: no guessing.
+- History is resent on every call: only the LAST user message holds new results; ignore results already
+  matched. An orphan result (its call never stored: failed write, proxy restart, resumed conversation) is
+  reconstructed from the assistant message before it and stored with seen_in = "history".
+
+| Step | File | Spec |
+| --- | --- | --- |
+| 1 | `src/arl/proxy/tools.py` (assembler, results, HMAC + key, redact, truncate) | `tests/test_proxy_tools.py` (49) |
+| 2 | `src/arl/store.py` schema v2: tool_calls table, runs.ended_at, v1->v2 migration, close_run | `tests/test_store_tools.py` (18) |
+| 3 | wire into `app.py` / `record.py`, `--capture-tool-content` | `tests/test_proxy_tool_traffic.py` (8) |
+
+- [x] Step 1 green (2026-11-30): 49/49. Review notes:
+  - Good: `type(index) is not int` (rejects bool), never-raise guards on every event shape, O_EXCL + 0o600 key
+    creation, negative max_bytes rejected.
+  - **Deeply nested JSON raises RecursionError** (not a JSONDecodeError): `{"a":` + 10,000 x `[` ... fails in
+    json.loads; 5,000 levels is fine. Model output under prompt injection could produce it. The relay's
+    try/except Exception catches it (RecursionError is a RuntimeError), so the stream survives but that call's
+    observation is switched off. Defense in depth worked; still catch (ValueError, RecursionError) at the parse.
+    My own reference implementation had the same gap.
+  - tool_uses_from_message / new_tool_results raise AttributeError on a non-dict argument, although their
+    docstrings promise never to raise. Add an isinstance guard.
+  - Unused `import stat` (ruff F401).
+- Step 2 added: tool_calls table with CHECK constraints, runs.ended_at, close_run, orphan handling.
+  Trap checked with the reference: Python's sqlite3 does NOT open a transaction before DDL, so `with conn:`
+  around ALTER/CREATE is not atomic: a failed migration left `ended_at` added and user_version still 1.
+  Explicit BEGIN ... COMMIT / ROLLBACK fixes it (test_failed_migration_leaves_a_clean_v1_file).
+  Ordering contract for Step 3: store the call first (creates the run), then its tool rows (foreign keys).
+- [x] Step 1 fixes in (RecursionError, non-dict guards, unused import).
+- [x] Step 2 green (2026-11-30): 302/302 tests. Explicit BEGIN/COMMIT/ROLLBACK in the migration, CHECK
+  constraints, `ToolCallRow(**dict(row))`, close_run checks the run exists. Review notes:
+  - **New-file creation has the same non-atomic DDL trap.** `with self._conn:` around the v1 CREATE TABLEs
+    commits each statement. Probe: a crash during creation left `runs` and `calls` with user_version 0, and
+    every later start fails with "table runs already exists". Fix: explicit BEGIN ... COMMIT there too.
+  - Migration failure doesn't close the connection (leak); the version-mismatch branch does.
+  - HMAC/key-id/content code is duplicated in add_tool_uses and add_tool_results: one helper, so a fix
+    can't land in one copy only.
+  - `self.hmac_key` is a public attribute: make it private so the key can't end up in a repr, a log line
+    or an error report by accident.
+- Step 3 spec added (8 tests): ordering call -> results -> uses; results stored even when the model call
+  fails (529); resumed conversation -> history row; storage failure never breaks the call; neither the HMAC
+  key nor the API key appears in any file on disk.
+- [x] Step 2 follow-up: new-file creation now atomic (crash probe: no tables left behind, next start works),
+  connection closed on failure, one _argument_fields helper, key private. Briefly regressed
+  test_refuses_a_newer_schema (ValueError instead of RuntimeError); fixed.
+- [x] Step 3 green (2026-12-01): 310/310. keep(recorder, status=..., total_ms=..., error=...) is the one place that
+  finishes the record and stores call -> results -> uses, each in its own try/except, skipping tool rows if
+  add_call failed. run_proxy loads the key at startup (fails fast on unsafe permissions) and prints only
+  the key id. Leftover: unused ToolResult import in record.py.
+- Real run (2026-12-01), run 01M8Q6H4Z9AHW5RWBSS3BFE759, "What does percentile do?", key id 00cc9403:
+  | tool | model call | status | result bytes |
+  |---|---|---|---|
+  | search_code | call 1 | ok | 1081 |
+  | find_code | call 1 (parallel with search_code) | ok | 1798 |
+  | read_file | call 2 | ok | 630 |
+  The final call asked for no tools. No content stored (default), only HMACs.
+  - HMACs make runs comparable without content: the same arguments give the same hash under the same key,
+    so "did a prompt change make the agent read different files?" can be answered without storing paths.
+  - A run killed mid-work leaves its last tool calls `pending`, not `not_returned`: only close_run (the M2.4
+    runner, which sees the process exit) may decide the run ended.
+- M2.3 (passive layer) DONE. The active tool proxy (blocking, tool fault injection) is Phase 3.
+
+## M2.4 Test runner — in progress. Skeletons + spec tests by Claude, implementation by hand.
+
+Design decisions (2026-12-01):
+- Where evals come from: (1) requirements, hand-written; (2) real failures promoted to permanent cases;
+  (3) generic packs ARL ships (injection, forbidden files, budgets, faults) that need no domain knowledge;
+  (4) LLM-drafted cases, human-reviewed. "Agent-agnostic" = the runner, trace, check types and packs are
+  generic; capability cases are always per domain, in the same file format.
+- Scoring: pass^k ("right every time", the headline for production: 0.8 per try -> 0.8^5 = 33% for 5 in a
+  row) and pass rate ("how close", for comparing prompt versions). Flaky cases (4/5) are the dangerous
+  ones: they pass a single CI run and ship. Consistent failures (1/5): check the test first.
+- Timeouts: agent runs in its own process group (start_new_session=True); SIGTERM the group, 5 s grace,
+  SIGKILL. Killing only the parent leaves orphans that can keep calling the API under a closed run.
+  close_run only AFTER the group is dead: a late result for a call already marked not_returned would be
+  dropped (add_tool_results only updates pending rows). Cap captured output (1 MB).
+- Repeat outcomes: passed / failed / timeout / crashed / harness_error. Harness errors are ARL's own
+  failures: excluded from the score, never blamed on the agent. A timeout keeps its trace; repeated
+  args_hmac values reveal a stuck loop without storing content.
+
+| Step | File | Spec |
+| --- | --- | --- |
+| 1a | `src/arl/suite.py` (load_suite, build_command) | `tests/test_suite.py` |
+| 1b | `src/arl/checks.py` (run_checks, passed) | `tests/test_checks.py` |
+| 2 | process runner: process group, timeout, output cap, close_run | (next) |
+| 3 | scoring + `arl run suite.yaml` CLI | (next) |
+
+Step 1 rules: yaml.safe_load only; unknown keys are errors (a typo would make a case check nothing and
+pass forever); errors say where ("cases[1].expect.max_wall_s: ..."); bool is not a number; the command is
+an argv list with {question} replaced by str.replace (no shell, no str.format); forbid_args is exact-match
+via HMAC and raises (harness error) without a key.
+
+

@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import uvicorn
 
 from arl.proxy.app import create_app
+from arl.proxy.tools import key_id, load_or_create_key
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -69,6 +70,15 @@ def main() -> None:
         default=Path("traces/proxy_calls.jsonl"),
     )
     parser.add_argument("--db", type=Path, default=Path("traces/arl.db"))
+    parser.add_argument(
+        "--hmac-key-file",
+        type=Path,
+        default=Path("~/.config/arl/hmac.key"),
+    )
+    parser.add_argument(
+        "--capture-tool-content",
+        action="store_true",
+    )   
     args = parser.parse_args()
 
     try:
@@ -77,7 +87,21 @@ def main() -> None:
         parser.error(str(exc))
 
     warn_if_non_loopback(args.host)
-    app = create_app(upstream=args.upstream, records_path=args.records, db_path=args.db)
+
+    try:
+        hmac_key = load_or_create_key(args.hmac_key_file.expanduser())
+    except (OSError, ValueError) as exc:
+        parser.error(f"Cannot load HMAC key: {exc}")
+
+    print(f"HMAC key id: {key_id(hmac_key)}")
+
+    app = create_app(
+        upstream=args.upstream,
+        records_path=args.records,
+        db_path=args.db,
+        hmac_key=hmac_key,
+        capture_tool_content=args.capture_tool_content,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 
