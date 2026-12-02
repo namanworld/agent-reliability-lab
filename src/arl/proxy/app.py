@@ -56,6 +56,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from arl.ids import is_ulid
+from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
 from arl.store import TraceStore
@@ -126,6 +127,8 @@ def create_app(
 
     app = FastAPI(title="ARL LLM proxy", lifespan=lifespan)
     app.state.records: list[CallRecord] = []
+    app.state.inflight = InflightTracker()
+    inflight = app.state.inflight
 
     def keep(
         recorder: CallRecorder,
@@ -134,33 +137,38 @@ def create_app(
         total_ms: float,
         error: str | None = None,
     ) -> None:
-        record = recorder.finish(status=status, total_ms=total_ms, error=error)
-        app.state.records.append(record)
+        try:
+            record = recorder.finish(status=status, total_ms=total_ms, error=error)
+            app.state.records.append(record)
 
-        if records_path is not None:
+            if records_path is not None:
+                try:
+                    append_jsonl(records_path, record)
+                except OSError:
+                    logger.exception("Could not persist proxy call record")
+
+            if store is None:
+                return
+
             try:
-                append_jsonl(records_path, record)
-            except OSError:
-                logger.exception("Could not persist proxy call record")
+                store.add_call(record)
+            except Exception:
+                logger.exception("Could not persist proxy call record to SQLite")
+                return
 
-        if store is None:
-            return
+            try:
+                store.add_tool_results(record.run_id, recorder.tool_results)
+            except Exception:
+                logger.exception("Could not persist proxy tool results")
 
-        try:
-            store.add_call(record)
-        except Exception:
-            logger.exception("Could not persist proxy call record to SQLite")
-            return
-
-        try:
-            store.add_tool_results(record.run_id, recorder.tool_results)
-        except Exception:
-            logger.exception("Could not persist proxy tool results")
-
-        try:
-            store.add_tool_uses(record.id, record.run_id, recorder.tool_uses())
-        except Exception:
-            logger.exception("Could not persist proxy tool uses")
+            try:
+                store.add_tool_uses(record.id, record.run_id, recorder.tool_uses())
+            except Exception:
+                logger.exception("Could not persist proxy tool uses")
+        finally:
+            if recorder.run_id is not None:
+                inflight.done(recorder.run_id)
+        
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -169,6 +177,17 @@ def create_app(
     async def forward(request: Request, run_id: str | None):
         t0 = time.perf_counter()
         body = await request.body()
+        if run_id is not None and inflight.is_closed(run_id):
+            return JSONResponse(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "run is closed",
+                },
+            },
+            status_code=409,
+        )
         try:
             parsed = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -178,6 +197,8 @@ def create_app(
 
         stream = bool(parsed.get("stream"))
         recorder = CallRecorder(parsed, stream=stream, run_id=run_id)
+        if run_id is not None:
+            inflight.start(run_id)
         try:
             upstream_request = client.build_request(
                 "POST",
