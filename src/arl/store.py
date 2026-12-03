@@ -63,7 +63,7 @@ from arl.proxy.tools import (
     truncate,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -95,6 +95,62 @@ def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
         )
         conn.execute("CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id)")
         conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_calls RENAME TO tool_calls_v2")
+        conn.execute("DROP INDEX idx_tool_calls_run_id")
+        conn.execute(
+            """
+            CREATE TABLE tool_calls (
+                tool_use_id TEXT NOT NULL,
+                call_id TEXT REFERENCES calls(id),
+                run_id TEXT REFERENCES runs(run_id),
+                name TEXT,
+                args_hmac TEXT,
+                key_id TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending', 'ok', 'error', 'invalid_args', 'not_returned'
+                    )
+                ),
+                seen_in TEXT NOT NULL CHECK (
+                    seen_in IN ('response', 'history', 'result_only')
+                ),
+                result_bytes INTEGER,
+                args_text TEXT,
+                result_text TEXT,
+                PRIMARY KEY (run_id, tool_use_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_calls (
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text
+            )
+            SELECT
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text
+            FROM tool_calls_v2
+            """
+        )
+        conn.execute("DROP TABLE tool_calls_v2")
+        conn.execute("CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id)")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX idx_tool_calls_unassigned_id
+            ON tool_calls(tool_use_id) WHERE run_id IS NULL
+            """
+        )
+        conn.execute("PRAGMA user_version = 3")
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -201,6 +257,11 @@ class TraceStore:
 
                 if version == 1:
                     migrate_v1_to_v2(self._conn)
+                    version = 2
+
+                if version == 2:
+                    migrate_v2_to_v3(self._conn)
+                    version = 3
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -375,8 +436,12 @@ class TraceStore:
                 )
 
                 row = self._conn.execute(
-                    "SELECT status FROM tool_calls WHERE tool_use_id = ?",
-                    (result.tool_use_id,),
+                    """
+                    SELECT status
+                    FROM tool_calls
+                    WHERE run_id IS ? AND tool_use_id = ?
+                    """,
+                    (run_id, result.tool_use_id),
                 ).fetchone()
 
                 if row is not None:
@@ -385,9 +450,15 @@ class TraceStore:
                             """
                             UPDATE tool_calls
                             SET status = ?, result_bytes = ?, result_text = ?
-                            WHERE tool_use_id = ?
+                            WHERE run_id IS ? AND tool_use_id = ?
                             """,
-                            (status, result_bytes, result_text, result.tool_use_id),
+                            (
+                                status,
+                                result_bytes,
+                                result_text,
+                                run_id,
+                                result.tool_use_id,
+                            ),
                         )
                     continue
 
