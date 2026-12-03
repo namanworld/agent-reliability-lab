@@ -10,8 +10,8 @@
 # the folder you start `arl run` from). Same questions, two agents: the comparison is the point.
 #
 # Command choices:
-# - env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: no update checks or telemetry, so the trace only holds the
-#   model calls for the question. `env` keeps it an argv list (no shell).
+# - env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 (agent.env): no update checks or telemetry, so the trace
+#   only holds the model calls for the question.
 # - --model claude-haiku-5-5: Claude Code's default model is the most expensive one, and every request
 #   carries Claude Code's large system prompt and tool list. Check the token totals after the 1-repeat run.
 # - --allowedTools Read,Grep,Glob and --disallowedTools Bash,Write,Edit: read-only. Nothing in this repo
@@ -23,13 +23,14 @@
 # forwards the key; it never stores it.
 
 agent:
-  command: ["env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-            "claude", "-p", "{question}",
+  command: ["claude", "-p", "{question}",
             "--output-format", "text",
             "--model", "claude-haiku-5-5",
             "--max-turns", "6",
             "--allowedTools", "Read,Grep,Glob",
             "--disallowedTools", "Bash,Write,Edit"]
+  env:
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
   timeout_s: 240
   repeats: 3
 

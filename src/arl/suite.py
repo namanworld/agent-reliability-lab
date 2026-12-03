@@ -2,6 +2,8 @@
 
     agent:
       command: ["uv", "run", "python", "scripts/ask.py", "{question}"]
+      env:                           # optional; extra child-process environment variables
+        FEATURE_FLAG: "1"
       timeout_s: 120          # per repeat; the whole process group is killed after this
       repeats: 3              # default for every case
     cases:
@@ -33,6 +35,8 @@ WHY SO STRICT (every rule below has a test)
   element with str.replace. Two traps avoided:
     * shell injection: a question like `x"; rm -rf ~; "` stays ONE argument, no shell parses it.
     * str.format: a question containing "{0}" or "{x}" would crash or be misread by .format.
+- agent.env overlays the shell environment, but ARL always sets ANTHROPIC_BASE_URL last so requests
+  continue through the proxy; PATH and ANTHROPIC_BASE_URL cannot be set by the suite.
 """
 
 from __future__ import annotations
@@ -84,6 +88,7 @@ class AgentSpec:
     command: tuple[str, ...]
     timeout_s: float
     repeats: int
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -155,7 +160,7 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats"},
+        {"command", "timeout_s", "repeats", "env"},
         {"command"},
     )
     command = agent_data["command"]
@@ -168,12 +173,30 @@ def load_suite(text: str) -> Suite:
         raise SuiteError(
             "agent.command: must be a non-empty list of strings containing {question}"
         )
+    raw_env = agent_data.get("env", {})
+    if not isinstance(raw_env, dict):
+        raise SuiteError("agent.env: must be a mapping")
+    if any(not isinstance(name, str) for name in raw_env):
+        raise SuiteError("agent.env: variable names must be strings")
+
+    env_items: list[tuple[str, str]] = []
+    for name, value in raw_env.items():
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            raise SuiteError(f"agent.env: invalid variable name {name!r}")
+        if name == "PATH":
+            raise SuiteError("agent.env: PATH is not allowed; the agent inherits the host PATH")
+        if name == "ANTHROPIC_BASE_URL":
+            raise SuiteError("agent.env: ANTHROPIC_BASE_URL is managed by ARL")
+        if not isinstance(value, str):
+            raise SuiteError(f"agent.env.{name}: must be a string")
+        env_items.append((name, value))
 
     agent_repeats = _positive_int(agent_data.get("repeats", 1), "agent.repeats")
     agent = AgentSpec(
         command=tuple(command),
         timeout_s=_positive_number(agent_data.get("timeout_s", 120), "agent.timeout_s"),
         repeats=agent_repeats,
+        env=tuple(env_items),
     )
 
     cases_data = data["cases"]

@@ -19,8 +19,9 @@ STATUS OF A REPEAT (each points to a different fix)
     passed/failed  process exited 0: all checks passed or not (prompt / logic)
     harness_error  ARL's own failure, NEVER the agent's: the command can't be started
                    (FileNotFoundError / PermissionError), the proxy is still writing after
-                   idle_timeout_s, the store fails, or a check can't run (ValueError, e.g.
-                   forbid_args without a key). `error` says which.
+                   idle_timeout_s, the store fails, a check can't run (ValueError, e.g.
+                   forbid_args without a key), or exit 126/127 occurs before any model call.
+                   `error` says which.
 Checks still run for timeout and crashed repeats (when the evidence can be read): the report
 can then show what the agent had done before it stopped. They don't change the status.
 On a harness error, still close the run in the tracker and the store (best effort), so
@@ -104,8 +105,10 @@ async def run_repeat(
     run_id: str | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
+    agent_env = dict(os.environ) if base_env is None else dict(base_env)
+    agent_env.update(agent.env)
     env = run_env(
-        dict(os.environ) if base_env is None else base_env,
+        agent_env,
         proxy_url,
         run_id,
     )
@@ -159,9 +162,16 @@ async def run_repeat(
 
     try:
         store.close_run(run_id, now_iso())
+        calls = store.calls_for_run(run_id)
+        if proc.exit_code in (126, 127) and not calls:
+            return result(
+                "harness_error",
+                proc=proc,
+                error=f"agent command could not run (exit code {proc.exit_code})",
+            )
         evidence = RunEvidence(
             answer=proc.stdout,
-            calls=store.calls_for_run(run_id),
+            calls=calls,
             tool_calls=store.tool_calls_for_run(run_id),
             wall_ms=proc.wall_ms,
         )
