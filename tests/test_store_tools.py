@@ -27,8 +27,8 @@ def result(tool_use_id, text="ok", is_error=False, call=None):
     return ToolResult(tool_use_id, is_error, text, call)
 
 
-def test_schema_version_is_2():
-    assert SCHEMA_VERSION == 2
+def test_schema_version_is_3():
+    assert SCHEMA_VERSION == 3
 
 
 def test_tool_uses_are_stored_pending_with_hmac_and_no_content(store):
@@ -131,6 +131,28 @@ def test_tool_rows_need_their_run_to_exist_first(store):
         store.add_tool_results("01JDQ0000000000000000000ZZ", [result("toolu_7")])
 
 
+def test_the_same_tool_use_id_in_two_runs_is_stored_for_both(tmp_path):
+    # Replayed or recorded responses can repeat tool_use_ids across runs.
+    s = TraceStore(tmp_path / "arl.db", hmac_key=KEY)
+    other = "01JDQ0000000000000000000BB"
+    s.add_call(make_record(1))
+    s.add_call(make_record(2, run_id=other, id="call0002"))
+    s.add_tool_uses("call0001", RUN_A, [READ])
+    s.add_tool_uses("call0002", other, [READ])  # same tool_use_id, different run
+    try:
+        (first_run_call,) = s.tool_calls_for_run(RUN_A)
+        (second_run_call,) = s.tool_calls_for_run(other)
+        assert first_run_call.tool_use_id == second_run_call.tool_use_id == READ.tool_use_id
+
+        s.add_tool_results(other, [result(READ.tool_use_id, "second run result")])
+        (first_run_call,) = s.tool_calls_for_run(RUN_A)
+        (second_run_call,) = s.tool_calls_for_run(other)
+        assert first_run_call.status == "pending"
+        assert (second_run_call.status, second_run_call.result_bytes) == ("ok", 17)
+    finally:
+        s.close()
+
+
 def test_database_refuses_an_unknown_status(store):
     with pytest.raises(sqlite3.IntegrityError), store._conn:
         store._conn.execute(
@@ -176,7 +198,7 @@ def test_v1_file_is_migrated_and_keeps_its_data(tmp_path):
     s.close()
     assert "ended_at" in columns(path, "runs")
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
     conn.close()
 
 
@@ -197,7 +219,83 @@ def test_failed_migration_leaves_a_clean_v1_file(tmp_path):
     conn.close()
 
 
-def test_new_file_is_created_at_version_2(tmp_path):
+def make_v2_file(path):
+    """Create a v2 database containing one stored tool call."""
+    make_v1_file(path)
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        ALTER TABLE runs ADD COLUMN ended_at TEXT;
+        CREATE TABLE tool_calls (
+            tool_use_id TEXT PRIMARY KEY,
+            call_id TEXT REFERENCES calls(id),
+            run_id TEXT REFERENCES runs(run_id),
+            name TEXT,
+            args_hmac TEXT,
+            key_id TEXT,
+            status TEXT NOT NULL CHECK (
+                status IN ('pending', 'ok', 'error', 'invalid_args', 'not_returned')
+            ),
+            seen_in TEXT NOT NULL CHECK (
+                seen_in IN ('response', 'history', 'result_only')
+            ),
+            result_bytes INTEGER,
+            args_text TEXT,
+            result_text TEXT
+        );
+        CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id);
+        INSERT INTO tool_calls (
+            tool_use_id, call_id, run_id, name, args_hmac, key_id,
+            status, seen_in, result_bytes, args_text, result_text
+        ) VALUES (
+            'toolu_old', 'old1', '01JDQ0000000000000000000AA', 'read_file',
+            'old_hash', 'old_key', 'pending', 'response', NULL, NULL, NULL
+        );
+        PRAGMA user_version = 2;
+    """)
+    conn.close()
+
+
+def test_v2_file_is_migrated_and_keeps_tool_data(tmp_path):
+    path = tmp_path / "arl.db"
+    make_v2_file(path)
+    store = TraceStore(path)
+    try:
+        (row,) = store.tool_calls_for_run(RUN_A)
+        assert (row.tool_use_id, row.call_id, row.status) == (
+            "toolu_old", "old1", "pending"
+        )
+    finally:
+        store.close()
+
+    conn = sqlite3.connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    conn.close()
+
+
+def test_failed_v2_migration_rolls_back(tmp_path):
+    path = tmp_path / "arl.db"
+    make_v2_file(path)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE INDEX idx_tool_calls_unassigned_id ON runs(run_id)")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.OperationalError):
+        TraceStore(path)
+
+    assert "tool_use_id" in columns(path, "tool_calls")
+    conn = sqlite3.connect(path)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert conn.execute(
+        "SELECT status FROM tool_calls WHERE tool_use_id = 'toolu_old'"
+    ).fetchone()[0] == "pending"
+    conn.close()
+
+
+def test_new_file_is_created_at_version_3(tmp_path):
     TraceStore(tmp_path / "arl.db").close()
     assert "ended_at" in columns(tmp_path / "arl.db", "runs")
     assert "status" in columns(tmp_path / "arl.db", "tool_calls")
+    conn = sqlite3.connect(tmp_path / "arl.db")
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    conn.close()
