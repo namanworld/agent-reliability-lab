@@ -1203,12 +1203,14 @@ Haiku 5.5; max 6 turns).
 Offline probe (Claude Code 2.1.335, fake upstream, no API key or model call): passed end to end through `arl run`.
 It also showed two places where ARL assumed more than the API promises (tests/test_claude_code_compat.py, 5 tests):
 - Claude Code posts to /v1/messages?beta=true. The proxy dropped the query string (upstream saw an empty query).
-  A transparent proxy forwards path AND query. Effect of dropping it on the real API: unverified.
+  A transparent proxy forwards path AND query. Fixed by preserving the raw ASGI query string when forwarding
+  to /v1/messages; tests cover both the plain and run-scoped routes.
 - Claude Code sends `system` role messages inside `messages`, after the user message holding tool results.
   new_tool_results only read the LAST message, so it found no results: a Read that Claude Code completed and
   reported was stored as not_returned. With no_unfinished_tools on by default, ARL would have FAILED A CORRECT
-  AGENT. Fix: new results = tool_result blocks in user messages after the LAST ASSISTANT message.
-  Verified with the fix in a scratch copy: Read -> ok (26 bytes); full suite 483 passed.
+  AGENT. Fixed by collecting tool_result blocks in user messages after the LAST ASSISTANT message, and
+  matching them against that assistant message's tool_use blocks. Orphan results without assistant history
+  remain supported.
 - Lesson: "agent-agnostic" was only tested against agents we wrote. The first outside agent broke an
   assumption within minutes. Test against real third-party traffic before claiming compatibility.
 - Not handled (optional per Claude Code's gateway docs): /v1/messages/count_tokens and /v1/models discovery

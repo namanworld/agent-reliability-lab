@@ -200,9 +200,12 @@ def create_app(
         if run_id is not None:
             inflight.start(run_id)
         try:
+            upstream_url = httpx.URL("/v1/messages").copy_with(
+                query=request.scope.get("query_string", b"")
+            )
             upstream_request = client.build_request(
                 "POST",
-                "/v1/messages",
+                upstream_url,
                 headers=forward_request_headers(request.headers),
                 content=body,
             )

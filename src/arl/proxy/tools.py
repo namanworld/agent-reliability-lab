@@ -10,8 +10,8 @@ through the model API:
         content_block_stop
     The pieces split anywhere (mid-string), like SSE chunks, so join them per block index and
     parse only at content_block_stop.
-  - the agent's NEXT REQUEST reports what happened: tool_result blocks in the last user message,
-    each with the same tool_use_id.
+  - the agent's NEXT REQUEST reports what happened: tool_result blocks appear in user messages
+    after the last assistant message. Some clients append system messages afterward.
 
 WHAT WE STORE (the policy decided in M2.3 design)
   default   name, id, HMAC of the canonical arguments, key id, status, result size. No content.
@@ -160,38 +160,54 @@ def new_tool_results(request_body: dict) -> list[ToolResult]:
     if not isinstance(messages, list) or not messages:
         return []
 
-    last = messages[-1]
-    if not isinstance(last, dict) or last.get("role") != "user":
-        return []
+    assistant_index = next(
+        (
+            index
+            for index in range(len(messages) - 1, -1, -1)
+            if isinstance(messages[index], dict)
+            and messages[index].get("role") == "assistant"
+        ),
+        None,
+    )
 
-    calls_by_id = {}
-    if len(messages) >= 2:
-        previous = messages[-2]
-        if isinstance(previous, dict) and previous.get("role") == "assistant":
-            calls_by_id = {
-                use.tool_use_id: use
-                for use in tool_uses_from_message(previous)
-            }
-
-    content = last.get("content")
-    if not isinstance(content, list):
-        return []
+    if assistant_index is None:
+        last = messages[-1]
+        if not isinstance(last, dict) or last.get("role") != "user":
+            return []
+        result_messages = [last]
+        calls_by_id: dict[str, ToolUse] = {}
+    else:
+        assistant = messages[assistant_index]
+        if not isinstance(assistant, dict):
+            return []
+        calls_by_id = {
+            use.tool_use_id: use
+            for use in tool_uses_from_message(assistant)
+        }
+        result_messages = messages[assistant_index + 1 :]
 
     results = []
-    for block in content:
-        if not isinstance(block, dict) or block.get("type") != "tool_result":
+    for message in result_messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
             continue
-        tool_id = block.get("tool_use_id")
-        if not isinstance(tool_id, str):
+        content = message.get("content")
+        if not isinstance(content, list):
             continue
-        results.append(
-            ToolResult(
-                tool_use_id=tool_id,
-                is_error=block.get("is_error") is True,
-                text=result_text(block.get("content")),
-                call=calls_by_id.get(tool_id),
+
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            tool_id = block.get("tool_use_id")
+            if not isinstance(tool_id, str):
+                continue
+            results.append(
+                ToolResult(
+                    tool_use_id=tool_id,
+                    is_error=block.get("is_error") is True,
+                    text=result_text(block.get("content")),
+                    call=calls_by_id.get(tool_id),
+                )
             )
-        )
     return results
 
 
