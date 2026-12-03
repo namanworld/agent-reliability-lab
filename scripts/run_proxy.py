@@ -17,41 +17,18 @@ unencrypted. HTTP is allowed for localhost and loopback IPs, such as a local tes
 
 
 import argparse
-import ipaddress
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
 
 import uvicorn
 
 from arl.proxy.app import create_app
 from arl.proxy.tools import key_id, load_or_create_key
-
-
-def _is_loopback_host(host: str) -> bool:
-    if host.rstrip(".").lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def check_upstream(url: str) -> None:
-    try:
-        parsed = urlparse(url)
-        hostname = parsed.hostname
-    except ValueError as exc:
-        raise ValueError("Upstream must be an absolute HTTP(S) URL.") from exc
-
-    if parsed.scheme.lower() not in {"http", "https"} or hostname is None:
-        raise ValueError("Upstream must be an absolute HTTP(S) URL with a hostname.")
-    if parsed.scheme.lower() == "http" and not _is_loopback_host(hostname):
-        raise ValueError("Plain HTTP is only allowed for localhost or a loopback IP.")
+from arl.proxy.upstream import check_upstream, is_loopback_host
 
 
 def warn_if_non_loopback(host: str) -> None:
-    if not _is_loopback_host(host):
+    if not is_loopback_host(host):
         print(
             f"WARNING: proxy is binding to non-loopback host {host!r}; "
             "other devices may be able to reach it.",

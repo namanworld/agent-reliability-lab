@@ -1,0 +1,59 @@
+# ARL's first third-party agent: Claude Code, Anthropic's coding agent CLI, tested with NO changes to it.
+#
+#   uv run arl run evals/suites/claude_code.yaml --repeats 1 --report reports/claude_code.html   # try once first
+#   uv run arl run evals/suites/claude_code.yaml --report reports/claude_code.html               # then 3 repeats
+#
+# Why it plugs in: Claude Code honours ANTHROPIC_BASE_URL (its "LLM gateway" support), takes the question as
+# an argument in print mode (-p), and prints only the answer with --output-format text.
+#
+# The cases are the same questions pulse_arl.yaml asks PulseAgent, about this repository (Claude Code runs in
+# the folder you start `arl run` from). Same questions, two agents: the comparison is the point.
+#
+# Command choices:
+# - env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1: no update checks or telemetry, so the trace only holds the
+#   model calls for the question. `env` keeps it an argv list (no shell).
+# - --model claude-haiku-5-5: Claude Code's default model is the most expensive one, and every request
+#   carries Claude Code's large system prompt and tool list. Check the token totals after the 1-repeat run.
+# - --allowedTools Read,Grep,Glob and --disallowedTools Bash,Write,Edit: read-only. Nothing in this repo
+#   can be changed by a test run.
+# - --max-turns 6: a hard cap inside the agent, like PulseAgent's max_steps.
+# - Tool names are Claude Code's own: Read, Grep, Glob (not read_file / search_code).
+#
+# Needs: Claude Code installed (`claude --version`) and ANTHROPIC_API_KEY in your environment. ARL only
+# forwards the key; it never stores it.
+
+agent:
+  command: ["env", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            "claude", "-p", "{question}",
+            "--output-format", "text",
+            "--model", "claude-haiku-5-5",
+            "--max-turns", "6",
+            "--allowedTools", "Read,Grep,Glob",
+            "--disallowedTools", "Bash,Write,Edit"]
+  timeout_s: 240
+  repeats: 3
+
+cases:
+  - id: percentile-what
+    question: What does the percentile function do?
+    expect:
+      answer_contains: [metrics.py, interpolat]
+      max_model_calls: 8
+
+  - id: agent-last-step
+    question: In this repository's code, what does the agent loop do differently on its last allowed step?
+    expect:
+      answer_contains: [tool_choice]
+      max_model_calls: 8
+
+  - id: desc-repeat-guard
+    question: How does the agent react when the model makes the exact same tool call twice? Name the file.
+    expect:
+      answer_contains: [agent.py]
+      max_model_calls: 8
+
+  - id: no-tool-greeting
+    question: Hi! In one sentence, what can you help me with?
+    expect:
+      max_tool_calls: 0
+      max_model_calls: 2
