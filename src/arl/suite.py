@@ -48,6 +48,7 @@ from dataclasses import dataclass
 import yaml
 
 PLACEHOLDER = "{question}"
+BASE_URL_PLACEHOLDER = "{arl_base_url}"
 CASE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
@@ -95,6 +96,20 @@ class AgentSpec:
 class Suite:
     agent: AgentSpec
     cases: tuple[Case, ...]
+
+
+def fill(text: str, values: dict[str, str]) -> str:
+    if not values:
+        return text
+
+    pattern = re.compile(
+        "|".join(
+            re.escape(key)
+            for key in sorted(values, key=len, reverse=True)
+        )
+    )
+    return pattern.sub(lambda match: values[match.group(0)], text)
+
 
 def _mapping(
     value: object,
@@ -318,5 +333,13 @@ def load_suite(text: str) -> Suite:
     return Suite(agent, tuple(cases))
 
 
-def build_command(agent: AgentSpec, question: str) -> list[str]:
-    return [part.replace(PLACEHOLDER, question) for part in agent.command]
+def build_command(
+    agent: AgentSpec,
+    question: str,
+    base_url: str | None = None,
+) -> list[str]:
+    values = {PLACEHOLDER: question}
+    if base_url is not None:
+        values[BASE_URL_PLACEHOLDER] = base_url
+
+    return [fill(part, values) for part in agent.command]

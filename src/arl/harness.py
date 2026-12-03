@@ -31,10 +31,6 @@ SCORING A CASE
     valid      repeats that are not harness_error (harness errors are ARL's bugs: excluded)
     pass_rate  passed / valid                          None if valid == 0
     pass_all   valid > 0 and every valid repeat passed  None if valid == 0   ("pass^k")
-
-YOUR TASK
-Implement run_repeat and score_case. start_proxy / stop_proxy are given.
-Run:  uv run pytest tests/test_harness.py -v
 """
 
 from __future__ import annotations
@@ -53,9 +49,9 @@ import uvicorn
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
 from arl.ids import new_ulid
 from arl.proxy.inflight import InflightTracker
-from arl.runner import run_env, run_process
+from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
-from arl.suite import AgentSpec, Case, build_command
+from arl.suite import BASE_URL_PLACEHOLDER, AgentSpec, Case, build_command, fill
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +79,9 @@ class CaseScore:
     passed: int
     pass_rate: float | None
     pass_all: bool | None
-    counts: dict[str, int]  # status -> number of repeats, for every status that occurred
+    counts: dict[
+        str, int
+    ]  # status -> number of repeats, for every status that occurred
 
 
 def now_iso() -> str:
@@ -105,14 +103,14 @@ async def run_repeat(
     run_id: str | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
+    base_url = run_base_url(proxy_url, run_id)
+    values = {BASE_URL_PLACEHOLDER: base_url}
+
     agent_env = dict(os.environ) if base_env is None else dict(base_env)
-    agent_env.update(agent.env)
-    env = run_env(
-        agent_env,
-        proxy_url,
-        run_id,
-    )
-    argv = build_command(agent, case.question)
+    agent_env.update({name: fill(value, values) for name, value in agent.env})
+    agent_env["ANTHROPIC_BASE_URL"] = base_url
+    env = agent_env
+    argv = build_command(agent, case.question, base_url=base_url)
 
     def result(
         status: RepeatStatus,
@@ -142,9 +140,7 @@ async def run_repeat(
             logger.exception("Could not close run %s during cleanup", run_id)
 
     try:
-        proc = await run_process(
-            argv, env, agent.timeout_s, grace_s=grace_s
-        )
+        proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
     except (FileNotFoundError, PermissionError) as exc:
         close_quietly()
         return result("harness_error", error=f"cannot start agent: {exc}")
@@ -163,12 +159,20 @@ async def run_repeat(
     try:
         store.close_run(run_id, now_iso())
         calls = store.calls_for_run(run_id)
-        if proc.exit_code in (126, 127) and not calls:
+        if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
             return result(
                 "harness_error",
                 proc=proc,
                 error=f"agent command could not run (exit code {proc.exit_code})",
             )
+
+        if proc.outcome == "exited" and not calls:
+            return result(
+                "harness_error",
+                proc=proc,
+                error="agent exited successfully without making any model calls through the proxy",
+            )
+
         evidence = RunEvidence(
             answer=proc.stdout,
             calls=calls,
@@ -216,7 +220,9 @@ def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:
 async def start_proxy(app) -> tuple[uvicorn.Server, asyncio.Task, str]:
     """Serve `app` on 127.0.0.1 with a free port, in THIS event loop (so the runner can read
     app.state.inflight directly). Returns (server, task, base_url)."""
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    )
     task = asyncio.create_task(server.serve())
     deadline = time.monotonic() + 10
     while not server.started:

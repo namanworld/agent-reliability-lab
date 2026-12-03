@@ -26,7 +26,6 @@ import textwrap
 
 import pytest
 from test_harness import FakeInflight, FakeStore
-from test_store import make_record
 
 from arl.harness import run_repeat
 from arl.suite import AgentSpec, Case, Expect, SuiteError, load_suite
@@ -81,7 +80,7 @@ def spec(code, env=()):
 
 async def go(agent, store=None, **expect):
     return await run_repeat(Case("c1", "q", 1, Expect(no_unfinished_tools=False, **expect)), agent, repeat=1,
-                            proxy_url="http://127.0.0.1:9", store=store or FakeStore([]),
+                            proxy_url="http://127.0.0.1:9", store=store or FakeStore([], calls=[]),
                             inflight=FakeInflight([]), hmac_key=None, base_env=dict(os.environ), run_id=RUN)
 
 
@@ -89,7 +88,7 @@ async def test_agent_env_reaches_the_agent_and_arl_url_wins():
     code = "import os; print(os.environ['MY_FLAG'], os.environ['ANTHROPIC_BASE_URL'])"
     # Built in code (not from YAML), so the suite validation doesn't stop the override attempt here.
     agent = spec(code, env=(("MY_FLAG", "on"), ("ANTHROPIC_BASE_URL", "http://elsewhere")))
-    r = await go(agent, answer_contains=(f"on http://127.0.0.1:9/runs/{RUN}",))
+    r = await go(agent, store=FakeStore([]), answer_contains=(f"on http://127.0.0.1:9/runs/{RUN}",))
     assert r.status == "passed", r
 
 
@@ -122,12 +121,6 @@ async def test_not_executable_is_a_harness_error():
     assert r.status == "harness_error" and "126" in r.error
 
 
-class StoreWithCalls(FakeStore):
-    def calls_for_run(self, run_id):
-        super().calls_for_run(run_id)
-        return [make_record(1, run_id=run_id)]
-
-
 async def test_exit_127_after_model_calls_is_a_real_crash():
-    r = await go(spec("import sys; sys.exit(127)"), store=StoreWithCalls([]))
+    r = await go(spec("import sys; sys.exit(127)"), store=FakeStore([]))  # default: one model call
     assert r.status == "crashed"

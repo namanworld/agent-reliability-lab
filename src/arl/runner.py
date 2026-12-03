@@ -106,9 +106,13 @@ def _signal_group(pgid: int, sig: int) -> None:
         pass
 
 
+def run_base_url(proxy_url: str, run_id: str) -> str:
+    return f"{proxy_url.rstrip('/')}/runs/{run_id}"
+
+
 def run_env(base: dict[str, str], proxy_url: str, run_id: str) -> dict[str, str]:
     env = dict(base)
-    env["ANTHROPIC_BASE_URL"] = f"{proxy_url.rstrip('/')}/runs/{run_id}"
+    env["ANTHROPIC_BASE_URL"] = run_base_url(proxy_url, run_id)
     return env
 
 
