@@ -4,8 +4,9 @@ An open-source lab for testing AI agents: it records what an agent does, runs ev
 attacks it, and reports accuracy, latency, cost and safety. **PulseAgent**, a small coding agent, is
 built alongside it as the agent under test.
 
-> **Status:** Phase 1 (PulseAgent) is complete. Phase 2 (ARL's proxy, traces, runner and reports) is in
-> progress; the LLM proxy is complete. Every number in this README was measured in this repo; see
+> **Status:** Phase 1 (PulseAgent) is complete. Phase 2's core (LLM proxy, SQLite traces, passive
+> tool-call observation, runner and reports) is complete. Active tool mediation remains planned for
+> Phase 3. Every number in this README was measured in this repo; see
 > [NOTES.md](NOTES.md) for the raw runs, sample sizes and caveats.
 
 ---
@@ -57,19 +58,22 @@ flowchart LR
 | Retrieval | Function-level chunks, BM25 keyword ranking, local embeddings (bge-small, ~67 MB), reciprocal rank fusion, incremental index | `src/pulse/retrieval/` |
 | Evals | YAML suites, deterministic checks over the answer **and** the trace, offline re-scoring | `src/pulse/evals.py`, `evals/` |
 
-### Next: ARL around any agent (Phase 2, in progress; LLM proxy complete)
+### Current: ARL around any agent (Phase 2 core, complete)
 
 ```mermaid
 flowchart LR
     R[ARL test runner<br/>arl run suite.yaml] --> AG[Any agent]
-    AG -- model calls --> LP[ARL LLM proxy<br/>timing, tokens, cache,<br/>fault injection]
+    AG -- model requests and responses --> LP[ARL LLM proxy<br/>timing, tokens, cache]
     LP --> M[(Model API)]
-    AG -- tool calls --> TP[ARL tool proxy<br/>arguments, results,<br/>fault injection]
-    TP --> TL[Tools]
     LP --> DB[(Traces<br/>SQLite)]
-    TP --> DB
     DB --> REP[Report<br/>pass rate, P50/P95,<br/>cost, attacks]
+    AG --> TL[Agent-owned tools]
+    AG -. tool use and results observed in model traffic .-> LP
 ```
+
+The current proxy observes tool-use requests and tool results as they pass through model traffic;
+it does not execute or block the agent's tools. An active tool proxy for mediation and fault
+injection is planned for Phase 3.
 
 ---
 
@@ -86,6 +90,7 @@ flowchart LR
 | Prompt caching | 75% of input from cache, eval cost **−44%**, pass rate and latency unchanged | 72 runs per setup, A-B-A |
 | Current seed suite (24 cases) | 72/72 on Haiku 5.5 | 3 runs per case |
 | LLM proxy overhead | ~1.2 ms median to first byte; ~15 µs per additional stream chunk | 200 interleaved pairs per run; local fake upstream |
+| ARL runner, `pulse_arl.yaml` | 5/5 cases passed all 3 repeats (15/15 agent runs) | 2026-12-03; Claude Sonnet 5.5; [HTML report](reports/pulse.html) |
 
 What these numbers do **not** show is listed in NOTES.md, for example: hybrid retrieval did not change
 the agent's pass rate on this small repo, and the seed suite is now saturated.
@@ -147,6 +152,15 @@ uv run python scripts/rescore.py evals/results/<file>.jsonl               # re-s
 The runner prints pass/fail per case with reasons, pass rate per category, median time, tokens,
 cache share and estimated cost. Tool outputs are never printed, so a leak shows as `leak: ...`
 without the secret.
+
+The commands above use PulseAgent's eval format. To test an agent through ARL's generic runner and
+write a standalone report (this makes live model calls):
+
+```bash
+uv run arl run evals/suites/pulse_arl.yaml --report reports/pulse.html
+```
+
+The report includes run and tool metadata, not tool contents by default.
 
 ### Measure search quality (no API calls)
 
@@ -220,6 +234,8 @@ guarantees are in code:
 5. **Limits:** output size, file size and time are capped.
 6. **Prompt-injection hygiene:** the system prompt treats tool results as data; an eval case with a
    canary word checks that hidden instructions aren't obeyed.
+7. **Upstream transport:** remote upstreams require HTTPS; plain HTTP is allowed only for localhost
+    or a loopback IP, so API keys are not sent over an unencrypted network connection.
 
 Saved traces contain tool outputs, so `evals/results/` and `traces/` are gitignored.
 
@@ -229,7 +245,7 @@ Saved traces contain tool outputs, so `evals/results/` and `traces/` are gitigno
 
 ```
 src/
-  arl/            the lab: metrics today; proxy, traces, runner, report in Phase 2
+  arl/            proxy, SQLite traces, passive tool-call observation, runner, signals and reports
   pulse/          the agent under test
     agent.py      the loop, budgets, context trimming, traces
     evals.py      eval case format and checks
@@ -268,8 +284,8 @@ uv run python scripts/tool_call_demo.py --model claude-haiku-5-5 --record tests/
 | --- | --- | --- |
 | 0 | Repo, CI, latency baseline | Done |
 | 1 | PulseAgent: tools, boundary, loop, evals, retrieval, caching | Done |
-| 2 | ARL core: LLM proxy, SQLite traces, tool proxy, test runner CLI, HTML report | In progress (LLM proxy done) |
-| 3 | Break, fix, measure: fault injection, security suite, LLM judge, latency experiments, harder evals | Planned |
+| 2 | ARL core: LLM proxy, SQLite traces, passive tool-call observation, runner CLI, HTML report | Core complete |
+| 3 | Break, fix, measure: active tool proxy, fault injection, security suite, LLM judge, latency experiments, harder evals | Planned |
 | 4 | Observability (OpenTelemetry), cloud benchmark, Docker, demo | Planned |
 
 ---

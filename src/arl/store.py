@@ -265,8 +265,8 @@ class TraceStore:
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
-                        f"Database schema version {version} is newer than this code supports ({SCHEMA_VERSION})"
-                        f"the supported version {SCHEMA_VERSION}"
+                        f"Database schema version {version} is newer than this code "
+                        f"supports ({SCHEMA_VERSION})"
                     )
         except BaseException:
             self._conn.close()

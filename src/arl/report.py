@@ -1,0 +1,225 @@
+"""M2.5 Step 2: one self-contained HTML report per suite run.
+
+WHAT'S IN IT
+    header       suite, start/end time, the exit code and what it means
+    summary      one row per case: id, pass^k, pass rate, status counts, number of signals
+    per case     its signals (and "path comparison unavailable" when path_comparable is False
+                 and the case has >= 2 passed repeats), then one block per repeat:
+                   status, run id, wall time vs model time (sum of its calls' total_ms),
+                   model calls, tool calls (name, status, result bytes), checks (pass/fail +
+                   detail), and for harness_error / crashed: error and stderr tail in <pre>
+    NOT in it    the agent's answer. RepeatResult doesn't keep stdout, on purpose: same
+                 data-minimization rule as the trace (no content by default).
+
+SECURITY: THE REPORT SHOWS TEXT THE AGENT CONTROLS (each rule has a test)
+    stderr tails, check details (which quote tool names and limits), tool names (from model
+    output), error messages. Any of them could contain HTML. The rules:
+    1. ESCAPE EVERY DYNAMIC VALUE with html.escape(str(value), quote=True), including numbers
+       and ids you "know" are safe: one rule, no exceptions, nothing to remember.
+       Build the page from your own fixed markup + escaped values only.
+    2. Never put dynamic values inside <script>, <style>, an event attribute (on...), or a
+       URL attribute (href/src). This page has no scripts and no links at all.
+    3. CSP as a second layer, the first element in <head>:
+           <meta http-equiv="Content-Security-Policy"
+                 content="default-src 'none'; style-src 'unsafe-inline'">
+       No scripts, no images, no fonts, no network requests: even a missed escape can't run
+       code or send anything anywhere. The page needs nothing external, so it costs nothing.
+    The tests parse your HTML and check that it only contains tags from ALLOWED_TAGS and no
+    on* attributes, whatever the agent printed.
+
+WRITING THE FILE
+    write_report writes to a temporary file in the same folder, then os.replace()s it onto the
+    target: a reader (or a CI artifact upload) never sees a half-written report, and a crash
+    leaves the previous report intact. Same idea as atomic migrations, for files.
+
+YOUR TASK
+Implement render_report and write_report. Run:  uv run pytest tests/test_report.py -v
+"""
+
+from __future__ import annotations
+
+import html
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from arl.harness import CaseScore, RepeatResult
+from arl.signals import CaseSignals, RepeatEvidence
+
+ALLOWED_TAGS = frozenset({
+    "html", "head", "meta", "title", "style", "body", "header", "main", "section", "h1", "h2",
+    "h3", "p", "table", "thead", "tbody", "tr", "th", "td", "ul", "li", "pre", "code", "span",
+    "strong", "small", "div", "details", "summary",
+})
+CSP = "default-src 'none'; style-src 'unsafe-inline'"
+EXIT_MEANING = {
+    0: "every case passed every valid repeat",
+    1: "at least one case failed",
+    3: "nothing failed, but some case could not be measured",
+    4: "usage error",
+}
+
+
+@dataclass(frozen=True)
+class ReportData:
+    suite: str  # path or name of the suite file
+    started_at: str
+    finished_at: str
+    exit_code: int
+    scores: list[CaseScore]  # in suite order
+    evidence: list[RepeatEvidence]  # every repeat of every case
+    signals: dict[str, CaseSignals]  # case_id -> its signals
+
+
+def render_report(data: ReportData) -> str:
+    page = [
+        "<!DOCTYPE html>",
+        "<html><head>",
+        f'<meta http-equiv="Content-Security-Policy" content="{esc(CSP)}">',
+        '<meta charset="utf-8">',
+        f"<title>{esc(data.suite)} - ARL report</title>",
+        """
+<style>
+body { font: 16px system-ui, sans-serif; margin: 2rem auto; max-width: 1000px; padding: 0 1rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid #ccc; padding: .5rem; text-align: left; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
+</style>
+""",
+        "</head><body><header>",
+        f"<h1>ARL report: {esc(data.suite)}</h1>",
+        f"<p>Started: {esc(data.started_at)}; finished: {esc(data.finished_at)}</p>",
+        (f"<p>Exit code: {esc(data.exit_code)} — "
+        f"{esc(EXIT_MEANING.get(data.exit_code, 'unknown'))}</p>"),
+        "</header><main><section><h2>Summary</h2>",
+        ("<table><thead><tr><th>Case</th><th>Pass^k</th><th>Pass rate</th>"
+        "<th>Statuses</th><th>Signals</th></tr></thead><tbody>"),
+    ]
+
+    for score in data.scores:
+        case_signals = data.signals.get(score.case_id)
+        pass_all = "n/a" if score.pass_all is None else ("yes" if score.pass_all else "no")
+        pass_rate = "n/a" if score.pass_rate is None else f"{score.pass_rate:.0%}"
+        statuses = ", ".join(
+            f"{name} {count}" for name, count in sorted(score.counts.items())
+        ) or "none"
+        signal_count = len(case_signals.signals) if case_signals else 0
+        page.append(
+            f"<tr><td>{esc(score.case_id)}</td><td>{esc(pass_all)}</td>"
+            f"<td>{esc(pass_rate)}</td><td>{esc(statuses)}</td>"
+            f"<td>{esc(signal_count)}</td></tr>"
+        )
+
+    page.append("</tbody></table></section>")
+
+    for score in data.scores:
+        case_id = score.case_id
+        case_signal_data = data.signals.get(case_id)
+        case_evidence = sorted(
+            (item for item in data.evidence if item.result.case_id == case_id),
+            key=lambda item: item.result.repeat,
+        )
+        passed_count = sum(item.result.status == "passed" for item in case_evidence)
+
+        page.extend(["<section>", f"<h2>Case: {esc(case_id)}</h2>"])
+        if case_signal_data:
+            if not case_signal_data.path_comparable and passed_count >= 2:
+                page.append("<p>Path comparison unavailable.</p>")
+            if case_signal_data.signals:
+                page.append("<ul>")
+                for signal in case_signal_data.signals:
+                    repeat_label = (
+                        "" if signal.repeat is None
+                        else f" (repeat {signal.repeat})"
+                    )
+                    page.append(
+                        f"<li><strong>{esc(signal.kind)}</strong>"
+                        f"{esc(repeat_label)}: {esc(signal.message)}</li>"
+                    )
+                page.append("</ul>")
+            else:
+                page.append("<p>No signals.</p>")
+        else:
+            page.append("<p>No signals.</p>")
+
+        for item in case_evidence:
+            result = item.result
+            wall = "n/a" if result.wall_ms is None else f"{result.wall_ms / 1000:.1f} s"
+            model_ms = sum(call.total_ms for call in item.calls)
+            page.extend([
+                "<details>",
+                f"<summary>Repeat {esc(result.repeat)}: {esc(result.status)}</summary>",
+                (f"<p>Run: {esc(result.run_id)}; wall time: {esc(wall)}; "
+                f"model time: {esc(f'{model_ms / 1000:.1f} s')}</p>"),
+                (f"<p>Model calls: {esc(len(item.calls))}; "
+                f"tool calls: {esc(len(item.tool_calls))}</p>"),
+            ])
+
+            if item.tool_calls:
+                page.append("<h3>Tool calls</h3><ul>")
+                for tool in item.tool_calls:
+                    name = tool.name if tool.name is not None else "unknown"
+                    result_bytes = (
+                        tool.result_bytes if tool.result_bytes is not None else "unknown"
+                    )
+                    page.append(
+                        f"<li>{esc(name)} — {esc(tool.status)}; "
+                        f"{esc(result_bytes)} result bytes</li>"
+                    )
+                page.append("</ul>")
+
+            if result.checks:
+                page.append("<h3>Checks</h3><ul>")
+                for check in result.checks:
+                    outcome = "passed" if check.passed else "failed"
+                    page.append(
+                        f"<li><strong>{esc(check.name)}: {esc(outcome)}</strong> — "
+                        f"{esc(check.detail)}</li>"
+                    )
+                page.append("</ul>")
+
+            if result.status in ("harness_error", "crashed"):
+                if result.error:
+                    page.append(f"<p>Error: {esc(result.error)}</p>")
+                if result.stderr_tail:
+                    page.append(f"<pre>{esc(result.stderr_tail)}</pre>")
+
+            page.append("</details>")
+
+        page.append("</section>")
+
+    page.append("</main></body></html>")
+    return "".join(page)
+
+
+def write_report(path: Path, page: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(page)
+
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def esc(value: object) -> str:
+    """Given: the one escaping function to use for every dynamic value."""
+    return html.escape(str(value), quote=True)
+
+
+_ = (RepeatResult,)
