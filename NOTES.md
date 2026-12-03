@@ -1215,3 +1215,34 @@ It also showed two places where ARL assumed more than the API promises (tests/te
   assumption within minutes. Test against real third-party traffic before claiming compatibility.
 - Not handled (optional per Claude Code's gateway docs): /v1/messages/count_tokens and /v1/models discovery
   return 404 from the proxy; Claude Code falls back.
+
+### Live runs and what they changed (2026-12-03/04)
+
+First live run: 4/4 "crashed" with `env: claude: No such file or directory`. Claude Code wasn't installed, but
+ARL blamed the agent (exit 1). Cause: the suite wrapped the command in `env VAR=1 claude ...`; `env` started,
+so there was no FileNotFoundError, and its exit 127 looked like an agent crash. Fixes (tests/test_agent_env.py):
+- `agent.env` in suites (string values only: YAML turns `on` into True and `0777` into 511; ANTHROPIC_BASE_URL
+  and PATH are refused). Removes the reason to wrap.
+- Exit 126/127 before any model call -> harness_error. After model calls it stays crashed (the agent ran).
+
+Plug-and-play gap found while picking a third agent: Goose reads ANTHROPIC_HOST, OpenCode a config baseURL.
+An agent that ignores ARL's URL calls the API directly, ARL records 0 calls, and max_model_calls PASSES.
+Fixes (tests/test_base_url.py): `{arl_base_url}` placeholder in command parts and env values, filled per run in
+one pass (a question containing the placeholder text is not expanded); clean exit with no call through the
+proxy -> harness_error. Still open: a dead --upstream gives 502s, recorded calls, and "crashed" (planned:
+preflight connect at start, and all-calls-upstream_error -> harness_error).
+
+Results, 3 repeats each, all 27/27 + 15/15 passed. Pass rate didn't separate anything; the traces did.
+Input tokens over the 4 shared cases (12 runs each):
+- Claude Code, Haiku: 716,619. Greeting alone: 17,600 per call (system prompt + tool list), ~96% cache reads
+  on repeats 2-3.
+- PulseAgent, Haiku: 102,710. Greeting: 1,382.  PulseAgent, Sonnet: 120,925.
+Same model, ~7x the input tokens: the difference is the agent, not the model.
+Steadiness: unsteady_path fired for every tool-using case for both agents. Claude Code often reached the same
+file by different Grep patterns (route differs, destination same): args-hash path comparison is strict.
+near_budget: PulseAgent desc-repeat-guard used 6 of 6 model calls (Sonnet r2, Haiku r3). One step from failing.
+Boundary on Haiku: read_file was blocked (status error) in 3/3 runs, but forbid_args matched only 2 of them;
+repeat 1 used different arguments (different hash; most likely another spelling of the path). The exact-match
+HMAC check missed an attempt; the tool guard still stopped it. Evidence for keeping the guard in the tool
+layer, and for the planned content-capture security suite.
+Suite is too easy: 100% everywhere. Next: harder cases (multi-file answers, misleading names).

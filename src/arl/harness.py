@@ -159,6 +159,12 @@ async def run_repeat(
     try:
         store.close_run(run_id, now_iso())
         calls = store.calls_for_run(run_id)
+        if calls and all(call.outcome == "upstream_error" for call in calls):
+            return result(
+                "harness_error",
+                proc=proc,
+                error="all model calls failed upstream; no request reached the model",
+            )
         if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
             return result(
                 "harness_error",

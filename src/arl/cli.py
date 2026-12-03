@@ -49,7 +49,7 @@ from arl.harness import (
 )
 from arl.proxy.app import create_app
 from arl.proxy.tools import load_or_create_key
-from arl.proxy.upstream import check_upstream
+from arl.proxy.upstream import UpstreamUnreachable, check_upstream, probe_upstream
 from arl.report import (
     ReportData,
     render_report,
@@ -128,6 +128,8 @@ async def run_suite(
         raise ValueError(f"unknown case id(s): {', '.join(sorted(unknown_ids))}")
 
     check_upstream(upstream)
+    if transport is None:
+        await probe_upstream(upstream)
     cases = [case for case in suite.cases if case_ids is None or case.id in case_ids]
     app = create_app(
         upstream=upstream,
@@ -290,17 +292,21 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     started_at = now_iso()
-    scores, results = asyncio.run(
-        run_suite(
-            suite,
-            db_path=args.db,
-            hmac_key=hmac_key,
-            upstream=args.upstream,
-            capture_tool_content=args.capture_tool_content,
-            case_ids=case_ids,
-            repeats=args.repeats,
+    try:
+        scores, results = asyncio.run(
+            run_suite(
+                suite,
+                db_path=args.db,
+                hmac_key=hmac_key,
+                upstream=args.upstream,
+                capture_tool_content=args.capture_tool_content,
+                case_ids=case_ids,
+                repeats=args.repeats,
+            )
         )
-    )
+    except UpstreamUnreachable as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        return EXIT_UNMEASURED
     finished_at = now_iso()
     print(format_table(scores, results))
     code = exit_code(scores)
