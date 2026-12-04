@@ -12,6 +12,7 @@ import pytest
 from proxy_fixtures import API_KEY, NON_STREAM_BODY, REQUEST, STREAM_BYTES
 from starlette.requests import ClientDisconnect
 
+from arl.ids import new_ulid
 from arl.proxy.app import (
     SSEParser,
     create_app,
@@ -104,6 +105,62 @@ async def test_non_streamed_response_passes_through_and_is_recorded():
     assert r.status_code == 200 and r.json() == NON_STREAM_BODY
     rec = app.state.records[-1]
     assert rec.stream is False and rec.output_tokens == 15 and rec.tool_calls == ["read_file"]
+
+
+async def test_auxiliary_anthropic_endpoints_are_forwarded_without_recording():
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"ok": True})
+
+    app = create_app(
+        upstream="https://api.test",
+        transport=httpx.MockTransport(handler),
+    )
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://proxy",
+    )
+    run_id = new_ulid()
+    body = b'{"model":"claude-sonnet-5-5","messages":[]}'
+    async with app.router.lifespan_context(app), client:
+        count_tokens = await client.post(
+            "/v1/messages/count_tokens?beta=true",
+            content=body,
+            headers=HEADERS,
+        )
+        run_count_tokens = await client.post(
+            f"/runs/{run_id}/v1/messages/count_tokens",
+            content=body,
+            headers=HEADERS,
+        )
+        models = await client.get("/v1/models?limit=1", headers=HEADERS)
+        model = await client.get(
+            f"/runs/{run_id}/v1/models/claude-sonnet-5-5",
+            headers=HEADERS,
+        )
+        unsupported = await client.get("/v1/unknown", headers=HEADERS)
+
+    assert [r.status_code for r in (count_tokens, run_count_tokens, models, model)] == [
+        200, 200, 200, 200
+    ]
+    assert all(
+        r.json() == {"ok": True}
+        for r in (count_tokens, run_count_tokens, models, model)
+    )
+    assert unsupported.status_code == 404
+    assert [(r.method, r.url.path) for r in requests] == [
+        ("POST", "/v1/messages/count_tokens"),
+        ("POST", "/v1/messages/count_tokens"),
+        ("GET", "/v1/models"),
+        ("GET", "/v1/models/claude-sonnet-5-5"),
+    ]
+    assert requests[0].url.query == b"beta=true"
+    assert requests[2].url.query == b"limit=1"
+    assert requests[0].content == body and requests[1].content == body
+    assert all(r.headers["x-api-key"] == API_KEY for r in requests)
+    assert app.state.records == []
 
 
 @pytest.mark.parametrize("upstream_status", [400, 429, 500, 529])

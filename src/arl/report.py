@@ -4,10 +4,12 @@ WHAT'S IN IT
     header       suite, start/end time, the exit code and what it means
     summary      one row per case: id, pass^k, pass rate, status counts, number of signals
     per case     its signals (and "path comparison unavailable" when path_comparable is False
-                 and the case has >= 2 passed repeats), then one block per repeat:
+                 and the case has >= 2 passed repeats); unsteady_path explains its strict
+                 ordered tool-name/argument-hash comparison, then one block per repeat:
                    status, run id, wall time vs model time (sum of its calls' total_ms),
                    model calls, tool calls (name, status, result bytes), checks (pass/fail +
-                   detail), and for harness_error / crashed: error and stderr tail in <pre>
+                   detail), and for harness_error / crashed / timeout: error and stderr tail in <pre>
+    setup        status, duration, run id, model call count, and failure details when present
     NOT in it    the agent's answer. RepeatResult doesn't keep stdout, on purpose: same
                  data-minimization rule as the trace (no content by default).
 
@@ -44,7 +46,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from arl.harness import CaseScore, RepeatResult
+from arl.harness import CaseScore, RepeatResult, SetupResult
+from arl.proxy.record import CallRecord
 from arl.signals import CaseSignals, RepeatEvidence
 
 ALLOWED_TAGS = frozenset({
@@ -62,6 +65,12 @@ EXIT_MEANING = {
 
 
 @dataclass(frozen=True)
+class SetupEvidence:
+    result: SetupResult
+    calls: list[CallRecord]
+
+
+@dataclass(frozen=True)
 class ReportData:
     suite: str  # path or name of the suite file
     started_at: str
@@ -70,6 +79,7 @@ class ReportData:
     scores: list[CaseScore]  # in suite order
     evidence: list[RepeatEvidence]  # every repeat of every case
     signals: dict[str, CaseSignals]  # case_id -> its signals
+    setup: SetupEvidence | None = None
 
 
 def render_report(data: ReportData) -> str:
@@ -93,10 +103,36 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
         f"<p>Started: {esc(data.started_at)}; finished: {esc(data.finished_at)}</p>",
         (f"<p>Exit code: {esc(data.exit_code)} — "
         f"{esc(EXIT_MEANING.get(data.exit_code, 'unknown'))}</p>"),
-        "</header><main><section><h2>Summary</h2>",
-        ("<table><thead><tr><th>Case</th><th>Pass^k</th><th>Pass rate</th>"
-        "<th>Statuses</th><th>Signals</th></tr></thead><tbody>"),
+        "</header><main>",
     ]
+
+    if data.setup is not None:
+        setup = data.setup.result
+        setup_status = "ok" if setup.ok else "failed"
+        setup_duration = (
+            "n/a" if setup.wall_ms is None else f"{setup.wall_ms / 1000:.1f} s"
+        )
+        page.extend(
+            [
+                "<section><h2>Setup</h2>",
+                (f"<p>Status: {esc(setup_status)}; duration: {esc(setup_duration)}; "
+                 f"run ID: {esc(setup.run_id)}; model calls: {esc(len(data.setup.calls))}</p>"),
+            ]
+        )
+        if not setup.ok:
+            if setup.error:
+                page.append(f"<p>Error: {esc(setup.error)}</p>")
+            if setup.stderr_tail:
+                page.append(f"<pre>{esc(setup.stderr_tail)}</pre>")
+        page.append("</section>")
+
+    page.extend(
+        [
+            "<section><h2>Summary</h2>",
+            ("<table><thead><tr><th>Case</th><th>Pass^k</th><th>Pass rate</th>"
+            "<th>Statuses</th><th>Signals</th></tr></thead><tbody>"),
+        ]
+    )
 
     for score in data.scores:
         case_signals = data.signals.get(score.case_id)
@@ -128,6 +164,12 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
             if not case_signal_data.path_comparable and passed_count >= 2:
                 page.append("<p>Path comparison unavailable.</p>")
             if case_signal_data.signals:
+                if any(signal.kind == "unsteady_path" for signal in case_signal_data.signals):
+                    page.append(
+                        "<p>Tool-path comparison is strict: tool names, argument hashes, "
+                        "and order must all match. Different searches count as different "
+                        "paths even if they reach the same file.</p>"
+                    )
                 page.append("<ul>")
                 for signal in case_signal_data.signals:
                     repeat_label = (
@@ -180,7 +222,7 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                     )
                 page.append("</ul>")
 
-            if result.status in ("harness_error", "crashed"):
+            if result.status in ("harness_error", "crashed", "timeout"):
                 if result.error:
                     page.append(f"<p>Error: {esc(result.error)}</p>")
                 if result.stderr_tail:
