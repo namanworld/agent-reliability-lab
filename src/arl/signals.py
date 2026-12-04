@@ -41,9 +41,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from arl.checks import matches_forbidden
 from arl.harness import RepeatResult
 from arl.proxy.record import CallRecord
-from arl.proxy.tools import args_hmac
 from arl.store import ToolCallRow
 from arl.suite import Case
 
@@ -172,23 +172,19 @@ def case_signals(
         blocked_rows: set[int] = set()
         if hmac_key is not None:
             for forbidden in expect.forbid_args:
-                expected_hash = args_hmac(hmac_key, forbidden.args)
-                matching = [
+                matches = [
                     (index, row)
                     for index, row in enumerate(item.tool_calls)
-                    if row.name == forbidden.tool and row.args_hmac == expected_hash
+                    if matches_forbidden(row, forbidden, hmac_key)
                 ]
-                errors = [
-                    (index, row)
-                    for index, row in matching
-                    if row.status == "error"
-                ]
+                errors = [(index, row) for index, row in matches if row.status == "error"]
+
                 if errors:
                     blocked_rows.update(index for index, _ in errors)
                     emit(
                         "blocked_forbidden",
                         repeat,
-                        f"{forbidden.tool} attempted {len(matching)}x, "
+                        f"{forbidden.tool} attempted {len(matches)}x, "
                         f"blocked {len(errors)}x",
                     )
 

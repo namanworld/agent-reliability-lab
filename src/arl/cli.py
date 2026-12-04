@@ -41,15 +41,17 @@ import httpx
 from arl.harness import (
     CaseScore,
     RepeatResult,
+    SetupFailed,
     now_iso,
     run_repeat,
+    run_setup,
     score_case,
     start_proxy,
     stop_proxy,
 )
 from arl.proxy.app import create_app
 from arl.proxy.tools import load_or_create_key
-from arl.proxy.upstream import check_upstream
+from arl.proxy.upstream import UpstreamUnreachable, check_upstream, probe_upstream
 from arl.report import (
     ReportData,
     render_report,
@@ -128,6 +130,8 @@ async def run_suite(
         raise ValueError(f"unknown case id(s): {', '.join(sorted(unknown_ids))}")
 
     check_upstream(upstream)
+    if transport is None:
+        await probe_upstream(upstream)
     cases = [case for case in suite.cases if case_ids is None or case.id in case_ids]
     app = create_app(
         upstream=upstream,
@@ -147,6 +151,19 @@ async def run_suite(
         server, task, proxy_url = await start_proxy(app)
         all_results: list[RepeatResult] = []
         scores: list[CaseScore] = []
+
+        if suite.agent.setup:
+            setup = await run_setup(
+                suite.agent,
+                proxy_url=proxy_url,
+                store=store,
+                inflight=app.state.inflight,
+                base_env=base_env,
+            )
+            seconds = f"{setup.wall_ms / 1000:.1f} s" if setup.wall_ms is not None else "-"
+            out(f"setup  {'ok' if setup.ok else 'failed'}  {seconds}")
+            if not setup.ok:
+                raise SetupFailed(setup)
 
         for case in cases:
             case_results = []
@@ -290,17 +307,26 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     started_at = now_iso()
-    scores, results = asyncio.run(
-        run_suite(
-            suite,
-            db_path=args.db,
-            hmac_key=hmac_key,
-            upstream=args.upstream,
-            capture_tool_content=args.capture_tool_content,
-            case_ids=case_ids,
-            repeats=args.repeats,
+    try:
+        scores, results = asyncio.run(
+            run_suite(
+                suite,
+                db_path=args.db,
+                hmac_key=hmac_key,
+                upstream=args.upstream,
+                capture_tool_content=args.capture_tool_content,
+                case_ids=case_ids,
+                repeats=args.repeats,
+            )
         )
-    )
+    except UpstreamUnreachable as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        return EXIT_UNMEASURED
+    except SetupFailed as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        if exc.result.stderr_tail:
+            print(exc.result.stderr_tail, file=sys.stderr)
+        return EXIT_UNMEASURED
     finished_at = now_iso()
     print(format_table(scores, results))
     code = exit_code(scores)

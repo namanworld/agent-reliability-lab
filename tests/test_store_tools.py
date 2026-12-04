@@ -27,8 +27,8 @@ def result(tool_use_id, text="ok", is_error=False, call=None):
     return ToolResult(tool_use_id, is_error, text, call)
 
 
-def test_schema_version_is_3():
-    assert SCHEMA_VERSION == 3
+def test_schema_version_is_4():
+    assert SCHEMA_VERSION == 4
 
 
 def test_tool_uses_are_stored_pending_with_hmac_and_no_content(store):
@@ -198,7 +198,7 @@ def test_v1_file_is_migrated_and_keeps_its_data(tmp_path):
     s.close()
     assert "ended_at" in columns(path, "runs")
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()
 
 
@@ -268,7 +268,7 @@ def test_v2_file_is_migrated_and_keeps_tool_data(tmp_path):
         store.close()
 
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()
 
 
@@ -292,10 +292,10 @@ def test_failed_v2_migration_rolls_back(tmp_path):
     conn.close()
 
 
-def test_new_file_is_created_at_version_3(tmp_path):
+def test_new_file_is_created_at_the_current_version(tmp_path):
     TraceStore(tmp_path / "arl.db").close()
     assert "ended_at" in columns(tmp_path / "arl.db", "runs")
     assert "status" in columns(tmp_path / "arl.db", "tool_calls")
     conn = sqlite3.connect(tmp_path / "arl.db")
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()

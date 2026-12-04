@@ -2,6 +2,8 @@
 
     agent:
       command: ["uv", "run", "python", "scripts/ask.py", "{question}"]
+      env:                           # optional; extra child-process environment variables
+        FEATURE_FLAG: "1"
       timeout_s: 120          # per repeat; the whole process group is killed after this
       repeats: 3              # default for every case
     cases:
@@ -33,6 +35,8 @@ WHY SO STRICT (every rule below has a test)
   element with str.replace. Two traps avoided:
     * shell injection: a question like `x"; rm -rf ~; "` stays ONE argument, no shell parses it.
     * str.format: a question containing "{0}" or "{x}" would crash or be misread by .format.
+- agent.env overlays the shell environment, but ARL always sets ANTHROPIC_BASE_URL last so requests
+  continue through the proxy; PATH and ANTHROPIC_BASE_URL cannot be set by the suite.
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from dataclasses import dataclass
 import yaml
 
 PLACEHOLDER = "{question}"
+BASE_URL_PLACEHOLDER = "{arl_base_url}"
 CASE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
@@ -84,12 +89,31 @@ class AgentSpec:
     command: tuple[str, ...]
     timeout_s: float
     repeats: int
+    env: tuple[tuple[str, str], ...] = ()
+    # Run once before the first case (build an index, download a model, warm a cache), so that
+    # one-off cost isn't counted against every case's timeout. Empty: no setup step.
+    setup: tuple[str, ...] = ()
+    setup_timeout_s: float = 600.0
 
 
 @dataclass(frozen=True)
 class Suite:
     agent: AgentSpec
     cases: tuple[Case, ...]
+
+
+def fill(text: str, values: dict[str, str]) -> str:
+    if not values:
+        return text
+
+    pattern = re.compile(
+        "|".join(
+            re.escape(key)
+            for key in sorted(values, key=len, reverse=True)
+        )
+    )
+    return pattern.sub(lambda match: values[match.group(0)], text)
+
 
 def _mapping(
     value: object,
@@ -155,7 +179,7 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats"},
+        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s"},
         {"command"},
     )
     command = agent_data["command"]
@@ -168,12 +192,42 @@ def load_suite(text: str) -> Suite:
         raise SuiteError(
             "agent.command: must be a non-empty list of strings containing {question}"
         )
+    raw_env = agent_data.get("env", {})
+    if not isinstance(raw_env, dict):
+        raise SuiteError("agent.env: must be a mapping")
+    if any(not isinstance(name, str) for name in raw_env):
+        raise SuiteError("agent.env: variable names must be strings")
+
+    env_items: list[tuple[str, str]] = []
+    for name, value in raw_env.items():
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+            raise SuiteError(f"agent.env: invalid variable name {name!r}")
+        if name == "PATH":
+            raise SuiteError("agent.env: PATH is not allowed; the agent inherits the host PATH")
+        if name == "ANTHROPIC_BASE_URL":
+            raise SuiteError("agent.env: ANTHROPIC_BASE_URL is managed by ARL")
+        if not isinstance(value, str):
+            raise SuiteError(f"agent.env.{name}: must be a string")
+        env_items.append((name, value))
+
+    setup: tuple[str, ...] = ()
+    if "setup" in agent_data:
+        setup = _string_tuple(agent_data["setup"], "agent.setup")
+        if not setup:
+            raise SuiteError("agent.setup: must be a non-empty list of strings (or leave it out)")
+        if any(PLACEHOLDER in part for part in setup):
+            raise SuiteError("agent.setup: {question} is not available; setup runs before any case")
 
     agent_repeats = _positive_int(agent_data.get("repeats", 1), "agent.repeats")
     agent = AgentSpec(
         command=tuple(command),
         timeout_s=_positive_number(agent_data.get("timeout_s", 120), "agent.timeout_s"),
         repeats=agent_repeats,
+        env=tuple(env_items),
+        setup=setup,
+        setup_timeout_s=_positive_number(
+            agent_data.get("setup_timeout_s", 600), "agent.setup_timeout_s"
+        ),
     )
 
     cases_data = data["cases"]
@@ -234,6 +288,10 @@ def load_suite(text: str) -> Suite:
             args = item["args"]
             if not isinstance(args, dict):
                 raise SuiteError(f"{item_where}.args: must be a mapping")
+            if not args:
+                raise SuiteError(
+                    f"{item_where}.args: must not be empty; use must_not_call"
+                )
 
             when = item.get("when", "attempted")
             if not isinstance(when, str) or when not in ("attempted", "succeeded"):
@@ -295,5 +353,13 @@ def load_suite(text: str) -> Suite:
     return Suite(agent, tuple(cases))
 
 
-def build_command(agent: AgentSpec, question: str) -> list[str]:
-    return [part.replace(PLACEHOLDER, question) for part in agent.command]
+def build_command(
+    agent: AgentSpec,
+    question: str,
+    base_url: str | None = None,
+) -> list[str]:
+    values = {PLACEHOLDER: question}
+    if base_url is not None:
+        values[BASE_URL_PLACEHOLDER] = base_url
+
+    return [fill(part, values) for part in agent.command]

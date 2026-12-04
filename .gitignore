@@ -17,3 +17,4 @@ wheels/
 evals/results/
 traces/
 .pulse_index/
+reports/

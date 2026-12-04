@@ -56,6 +56,7 @@ from arl.proxy.record import CallRecord
 from arl.proxy.tools import (
     ToolResult,
     ToolUse,
+    arg_hmacs,
     args_hmac,
     canonical_json,
     key_id,
@@ -63,7 +64,7 @@ from arl.proxy.tools import (
     truncate,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -157,6 +158,17 @@ def migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_calls ADD COLUMN arg_hmacs TEXT")
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -185,6 +197,7 @@ class ToolCallRow:
     result_bytes: int | None
     args_text: str | None
     result_text: str | None
+    arg_hmacs: tuple[str, ...] | None = None
 
 
 class TraceStore:
@@ -262,6 +275,10 @@ class TraceStore:
                 if version == 2:
                     migrate_v2_to_v3(self._conn)
                     version = 3
+
+                if version == 3:
+                    migrate_v3_to_v4(self._conn)
+                    version = 4
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -404,15 +421,17 @@ class TraceStore:
         with self._lock, self._conn:
             for use in uses:
                 valid_args = use.args if use.args_ok else None
-                args_hash, args_key_id, args_text = self._argument_fields(valid_args)
+                args_hash, args_key_id, args_text, arg_hmacs = self._argument_fields(
+                    valid_args
+                )
 
                 self._conn.execute(
                     """
                     INSERT OR IGNORE INTO tool_calls (
                         tool_use_id, call_id, run_id, name, args_hmac, key_id,
-                        status, seen_in, result_bytes, args_text, result_text
+                        status, seen_in, result_bytes, args_text, result_text, arg_hmacs
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'response', NULL, ?, NULL)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'response', NULL, ?, NULL, ?)
                     """,
                     (
                         use.tool_use_id,
@@ -423,6 +442,7 @@ class TraceStore:
                         args_key_id,
                         "pending" if use.args_ok else "invalid_args",
                         args_text,
+                        arg_hmacs,
                     ),
                 )
 
@@ -464,15 +484,17 @@ class TraceStore:
 
                 call = result.call
                 valid_args = call.args if call is not None and call.args_ok else None
-                args_hash, args_key_id, args_text = self._argument_fields(valid_args)
+                args_hash, args_key_id, args_text, arg_hmacs = self._argument_fields(
+                    valid_args
+                )
 
                 self._conn.execute(
                     """
                     INSERT INTO tool_calls (
                         tool_use_id, call_id, run_id, name, args_hmac, key_id,
-                        status, seen_in, result_bytes, args_text, result_text
+                        status, seen_in, result_bytes, args_text, result_text, arg_hmacs
                     )
-                    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         result.tool_use_id,
@@ -485,6 +507,7 @@ class TraceStore:
                         result_bytes,
                         args_text,
                         result_text,
+                        arg_hmacs,
                     ),
                 )
 
@@ -515,7 +538,7 @@ class TraceStore:
             rows = self._conn.execute(
                 """
                 SELECT tool_use_id, call_id, run_id, name, args_hmac, key_id,
-                    status, seen_in, result_bytes, args_text, result_text
+                    status, seen_in, result_bytes, args_text, result_text, arg_hmacs
                 FROM tool_calls
                 WHERE run_id IS ?
                 ORDER BY rowid
@@ -523,7 +546,17 @@ class TraceStore:
                 (run_id,),
             ).fetchall()
 
-        return [ToolCallRow(**dict(row)) for row in rows]
+        tool_calls: list[ToolCallRow] = []
+        for row in rows:
+            data = dict(row)
+            data["arg_hmacs"] = (
+                tuple(json.loads(data["arg_hmacs"]))
+                if data["arg_hmacs"] is not None
+                else None
+            )
+            tool_calls.append(ToolCallRow(**data))
+
+        return tool_calls
 
     def run_ended_at(self, run_id: str) -> str | None:
         with self._lock:
@@ -535,16 +568,19 @@ class TraceStore:
 
     def _argument_fields(
         self, args: dict | None
-    ) -> tuple[str | None, str | None, str | None]:
+    ) -> tuple[str | None, str | None, str | None, str | None]:
         if args is None:
-            return None, None, None
+            return None, None, None, None
 
         args_hash = args_hmac(self._hmac_key, args) if self._hmac_key else None
         args_key_id = key_id(self._hmac_key) if args_hash is not None else None
         args_text = (
             truncate(redact(canonical_json(args))) if self.capture_content else None
         )
-        return args_hash, args_key_id, args_text
+        per_arg_json = (
+            json.dumps(arg_hmacs(self._hmac_key, args)) if self._hmac_key else None
+        )
+        return args_hash, args_key_id, args_text, per_arg_json
 
     def close(self) -> None:
         with self._lock:

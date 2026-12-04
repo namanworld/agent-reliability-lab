@@ -14,6 +14,7 @@ import httpx
 import pytest
 from proxy_fixtures import NON_STREAM_BODY
 from test_proxy_app import FakeAnthropic
+from test_store import make_record
 
 from arl.checks import CheckResult
 from arl.harness import RepeatResult, run_repeat, score_case, start_proxy, stop_proxy
@@ -44,8 +45,11 @@ class FakeInflight:
 
 
 class FakeStore:
-    def __init__(self, log, fail=False):
-        self.log, self.fail = log, fail
+    """By default the run made one model call, like any real agent run through the proxy.
+    calls=[] means nothing reached the proxy (which ARL now treats as its own problem)."""
+
+    def __init__(self, log, fail=False, calls=None):
+        self.log, self.fail, self.calls = log, fail, calls
 
     def close_run(self, run_id, ended_at):
         self.log.append("close_run")
@@ -55,7 +59,7 @@ class FakeStore:
         self.log.append("read")
         if self.fail:
             raise RuntimeError("database is locked")
-        return []
+        return [make_record(1, run_id=run_id)] if self.calls is None else self.calls
 
     def tool_calls_for_run(self, run_id):
         return []

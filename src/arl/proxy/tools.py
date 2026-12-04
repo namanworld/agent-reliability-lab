@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import os
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -285,3 +286,16 @@ def truncate(text: str, max_bytes: int = 2048) -> str:
     prefix = encoded[:max_bytes].decode("utf-8", errors="ignore")
     removed = len(encoded) - len(prefix.encode("utf-8"))
     return f"{prefix}...[truncated {removed} bytes]"
+
+
+def normalize_arg(value: object) -> object:
+    if isinstance(value, str) and value:
+        return posixpath.normpath(value)
+    return value
+
+
+def arg_hmacs(key: bytes, args: dict) -> list[str]:
+    return sorted(
+        args_hmac(key, [name, normalize_arg(value)])
+        for name, value in args.items()
+    )

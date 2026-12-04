@@ -19,8 +19,9 @@ STATUS OF A REPEAT (each points to a different fix)
     passed/failed  process exited 0: all checks passed or not (prompt / logic)
     harness_error  ARL's own failure, NEVER the agent's: the command can't be started
                    (FileNotFoundError / PermissionError), the proxy is still writing after
-                   idle_timeout_s, the store fails, or a check can't run (ValueError, e.g.
-                   forbid_args without a key). `error` says which.
+                   idle_timeout_s, the store fails, a check can't run (ValueError, e.g.
+                   forbid_args without a key), or exit 126/127 occurs before any model call.
+                   `error` says which.
 Checks still run for timeout and crashed repeats (when the evidence can be read): the report
 can then show what the agent had done before it stopped. They don't change the status.
 On a harness error, still close the run in the tracker and the store (best effort), so
@@ -30,10 +31,6 @@ SCORING A CASE
     valid      repeats that are not harness_error (harness errors are ARL's bugs: excluded)
     pass_rate  passed / valid                          None if valid == 0
     pass_all   valid > 0 and every valid repeat passed  None if valid == 0   ("pass^k")
-
-YOUR TASK
-Implement run_repeat and score_case. start_proxy / stop_proxy are given.
-Run:  uv run pytest tests/test_harness.py -v
 """
 
 from __future__ import annotations
@@ -52,9 +49,9 @@ import uvicorn
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
 from arl.ids import new_ulid
 from arl.proxy.inflight import InflightTracker
-from arl.runner import run_env, run_process
+from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
-from arl.suite import AgentSpec, Case, build_command
+from arl.suite import BASE_URL_PLACEHOLDER, AgentSpec, Case, build_command, fill
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +79,36 @@ class CaseScore:
     passed: int
     pass_rate: float | None
     pass_all: bool | None
-    counts: dict[str, int]  # status -> number of repeats, for every status that occurred
+    counts: dict[
+        str, int
+    ]  # status -> number of repeats, for every status that occurred
+
+
+@dataclass(frozen=True)
+class SetupResult:
+    run_id: str  # setup's model calls (if any) are stored under their own run, never a case's
+    ok: bool
+    exit_code: int | None
+    wall_ms: float | None
+    stderr_tail: str
+    error: str | None  # why it failed; None when ok
+
+
+class SetupFailed(RuntimeError):
+    """The agent's setup step failed: no case can be measured (exit code 3)."""
+
+    def __init__(self, result: SetupResult):
+        super().__init__(f"agent setup failed: {result.error}")
+        self.result = result
+
+
+def agent_env(agent: AgentSpec, base_env: dict[str, str] | None, base_url: str) -> dict[str, str]:
+    """The environment for one agent process: base, then the suite's env (placeholders
+    filled), then ARL's base URL last, so the suite can never point the agent elsewhere."""
+    env = dict(os.environ) if base_env is None else dict(base_env)
+    env.update({name: fill(value, {BASE_URL_PLACEHOLDER: base_url}) for name, value in agent.env})
+    env["ANTHROPIC_BASE_URL"] = base_url
+    return env
 
 
 def now_iso() -> str:
@@ -104,12 +130,9 @@ async def run_repeat(
     run_id: str | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
-    env = run_env(
-        dict(os.environ) if base_env is None else base_env,
-        proxy_url,
-        run_id,
-    )
-    argv = build_command(agent, case.question)
+    base_url = run_base_url(proxy_url, run_id)
+    env = agent_env(agent, base_env, base_url)
+    argv = build_command(agent, case.question, base_url=base_url)
 
     def result(
         status: RepeatStatus,
@@ -139,9 +162,7 @@ async def run_repeat(
             logger.exception("Could not close run %s during cleanup", run_id)
 
     try:
-        proc = await run_process(
-            argv, env, agent.timeout_s, grace_s=grace_s
-        )
+        proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
     except (FileNotFoundError, PermissionError) as exc:
         close_quietly()
         return result("harness_error", error=f"cannot start agent: {exc}")
@@ -159,9 +180,30 @@ async def run_repeat(
 
     try:
         store.close_run(run_id, now_iso())
+        calls = store.calls_for_run(run_id)
+        if calls and all(call.outcome == "upstream_error" for call in calls):
+            return result(
+                "harness_error",
+                proc=proc,
+                error="all model calls failed upstream; no request reached the model",
+            )
+        if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
+            return result(
+                "harness_error",
+                proc=proc,
+                error=f"agent command could not run (exit code {proc.exit_code})",
+            )
+
+        if proc.outcome == "exited" and not calls:
+            return result(
+                "harness_error",
+                proc=proc,
+                error="agent exited successfully without making any model calls through the proxy",
+            )
+
         evidence = RunEvidence(
             answer=proc.stdout,
-            calls=store.calls_for_run(run_id),
+            calls=calls,
             tool_calls=store.tool_calls_for_run(run_id),
             wall_ms=proc.wall_ms,
         )
@@ -181,6 +223,59 @@ async def run_repeat(
         status = "passed" if passed(list(checks)) else "failed"
 
     return result(status, checks=checks, proc=proc)
+
+
+async def run_setup(
+    agent: AgentSpec,
+    *,
+    proxy_url: str,
+    store: TraceStore,
+    inflight: InflightTracker,
+    base_env: dict[str, str] | None = None,
+    idle_timeout_s: float = 10.0,
+    grace_s: float = 5.0,
+    run_id: str | None = None,
+) -> SetupResult:
+    """Run agent.setup once, through the proxy like a case, with its own timeout and run_id.
+
+    ok only for a clean exit (code 0). Anything else (can't start, non-zero exit, timeout)
+    means the agent may not be ready, so the suite stops with a harness error: measuring
+    cases against an agent whose setup failed would blame the agent for ARL's setup step.
+    """
+    run_id = new_ulid() if run_id is None else run_id
+    base_url = run_base_url(proxy_url, run_id)
+    argv = [fill(part, {BASE_URL_PLACEHOLDER: base_url}) for part in agent.setup]
+    env = agent_env(agent, base_env, base_url)
+
+    proc = None
+    error: str | None = None
+    try:
+        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s)
+    except (FileNotFoundError, PermissionError) as exc:
+        error = f"cannot start setup: {exc}"
+
+    # Same order as run_repeat: let in-flight calls finish recording, then close the run.
+    await inflight.wait_idle(run_id, idle_timeout_s)
+    inflight.close(run_id)
+    try:
+        store.close_run(run_id, now_iso())
+    except Exception:
+        logger.exception("Could not close setup run %s", run_id)
+
+    if proc is not None:
+        if proc.outcome == "timeout":
+            error = f"timed out after {agent.setup_timeout_s:g} s"
+        elif proc.exit_code != 0:
+            error = f"exited with code {proc.exit_code}"
+
+    return SetupResult(
+        run_id=run_id,
+        ok=error is None,
+        exit_code=proc.exit_code if proc is not None else None,
+        wall_ms=proc.wall_ms if proc is not None else None,
+        stderr_tail=proc.stderr_tail if proc is not None else "",
+        error=error,
+    )
 
 
 def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:
@@ -206,7 +301,9 @@ def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:
 async def start_proxy(app) -> tuple[uvicorn.Server, asyncio.Task, str]:
     """Serve `app` on 127.0.0.1 with a free port, in THIS event loop (so the runner can read
     app.state.inflight directly). Returns (server, task, base_url)."""
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning"))
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
+    )
     task = asyncio.create_task(server.serve())
     deadline = time.monotonic() + 10
     while not server.started:
