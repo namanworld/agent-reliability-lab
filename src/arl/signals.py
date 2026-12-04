@@ -10,9 +10,10 @@ KINDS (in this order in the output; within a kind, repeat-level signals by repea
       harness_errors    some repeats are harness errors (ARL couldn't measure them)
       unsteady_calls    PASSED repeats' model call counts differ by >= 2 (e.g. 4, 4, 6)
       unsteady_path     PASSED repeats (>= 2) took different tool paths. A path is the ordered
-                        tuple of (tool name, args_hmac) over the repeat's tool calls. Same answer,
-                        different route: e.g. repeat 3 read a different file. No content needed:
-                        equal arguments give equal HMACs.
+                        tuple of (tool name, args_hmac) over the repeat's tool calls. This is
+                        intentionally strict: different searches count as different paths even
+                        when they end at the same file. No content needed: equal arguments give
+                        equal HMACs.
                         If any of those tool calls has no args_hmac (no key when stored), paths
                         can't be compared reliably: (read_file, None) hides WHICH file. Then emit
                         no unsteady_path, and set `path_comparable=False` in the result (see

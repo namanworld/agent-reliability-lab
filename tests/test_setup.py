@@ -27,8 +27,9 @@ from test_cli import AGENT
 from test_harness import FakeInflight, FakeStore
 from test_proxy_app import FakeAnthropic
 
-from arl.cli import EXIT_UNMEASURED, main, run_suite
+from arl.cli import EXIT_UNMEASURED, build_report_data, main, run_suite
 from arl.harness import SetupFailed, run_setup
+from arl.report import render_report
 from arl.store import TraceStore
 from arl.suite import AgentSpec, Case, Expect, Suite, SuiteError, load_suite
 
@@ -135,12 +136,28 @@ def counting_suite(tmp_path, setup_code):
 async def test_setup_runs_once_before_the_cases_and_its_calls_are_not_counted(tmp_path):
     suite, marker = counting_suite(tmp_path, AGENT)  # setup itself calls the model once
     lines = []
-    _, results = await run_suite(
+    setup_results = []
+    scores, results = await run_suite(
         suite, db_path=tmp_path / "arl.db", hmac_key=None, upstream="https://api.test",
-        transport=httpx.MockTransport(FakeAnthropic().handler), base_env=dict(os.environ), out=lines.append)
+        transport=httpx.MockTransport(FakeAnthropic().handler), base_env=dict(os.environ),
+        out=lines.append, on_setup=setup_results.append)
     assert lines[0].startswith("setup  ok") and len(lines) == 3  # setup, then 2 repeats
     assert [r.status for r in results] == ["passed", "passed"]  # max_model_calls=1 still holds
     assert marker.read_text() == "xx"
+    report_data = build_report_data(
+        suite, scores, results, db_path=tmp_path / "arl.db", hmac_key=None,
+        suite_name="suite.yaml", started_at="start", finished_at="finish",
+        setup_result=setup_results[0],
+    )
+    assert report_data.setup is not None
+    assert len(report_data.setup.calls) == 1
+    setup_run_id = setup_results[0].run_id
+    report = render_report(report_data)
+    assert "Status: ok" in report
+    assert setup_results[0].wall_ms is not None
+    assert f"duration: {setup_results[0].wall_ms / 1000:.1f} s" in report
+    assert "model calls: 1" in report
+    assert setup_run_id in report
     store = TraceStore(tmp_path / "arl.db")
     try:
         assert all(len(store.calls_for_run(r.run_id)) == 1 for r in results)
@@ -179,11 +196,17 @@ def test_main_exits_3_when_setup_fails(tmp_path, capsys, monkeypatch):
     case = f"import pathlib; pathlib.Path({str(marker)!r}).touch()"
     failing = "import sys; sys.stderr.write('could not build the index'); sys.exit(1)"
     suite = tmp_path / "s.yaml"
+    report = tmp_path / "report.html"
     suite.write_text(f"agent: {{command: [{PY!r}, '-c', {case!r}, '{{question}}'], "
                      f"setup: [{PY!r}, '-c', {failing!r}]}}\n"
                      "cases: [{id: c, question: q}]", encoding="utf-8")
-    code = main(["run", str(suite), "--hmac-key-file", str(tmp_path / "k"), "--db", str(tmp_path / "arl.db")])
+    code = main(["run", str(suite), "--hmac-key-file", str(tmp_path / "k"),
+                 "--db", str(tmp_path / "arl.db"), "--report", str(report)])
     err = capsys.readouterr().err
     assert code == EXIT_UNMEASURED
     assert "agent setup failed" in err and "could not build the index" in err
     assert not marker.exists()
+    report_text = report.read_text(encoding="utf-8")
+    assert "Status: failed" in report_text
+    assert "run ID:" in report_text and "model calls: 0" in report_text
+    assert "could not build the index" in report_text

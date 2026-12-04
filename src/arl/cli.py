@@ -42,6 +42,7 @@ from arl.harness import (
     CaseScore,
     RepeatResult,
     SetupFailed,
+    SetupResult,
     now_iso,
     run_repeat,
     run_setup,
@@ -54,6 +55,7 @@ from arl.proxy.tools import load_or_create_key
 from arl.proxy.upstream import UpstreamUnreachable, check_upstream, probe_upstream
 from arl.report import (
     ReportData,
+    SetupEvidence,
     render_report,
     write_report,
 )
@@ -123,6 +125,7 @@ async def run_suite(
     repeats: int | None = None,
     base_env: dict[str, str] | None = None,
     out: Callable[[str], None] = print,
+    on_setup: Callable[[SetupResult], None] | None = None,
 ) -> tuple[list[CaseScore], list[RepeatResult]]:
     known_ids = {case.id for case in suite.cases}
     unknown_ids = (case_ids or set()) - known_ids
@@ -160,6 +163,8 @@ async def run_suite(
                 inflight=app.state.inflight,
                 base_env=base_env,
             )
+            if on_setup is not None:
+                on_setup(setup)
             seconds = f"{setup.wall_ms / 1000:.1f} s" if setup.wall_ms is not None else "-"
             out(f"setup  {'ok' if setup.ok else 'failed'}  {seconds}")
             if not setup.ok:
@@ -214,6 +219,8 @@ def build_report_data(
     suite_name: str,
     started_at: str,
     finished_at: str,
+    setup_result: SetupResult | None = None,
+    exit_code_override: int | None = None,
 ) -> ReportData:
     store = TraceStore(db_path, hmac_key=hmac_key)
     try:
@@ -233,6 +240,11 @@ def build_report_data(
             if item.result.case_id in evidence_by_case:
                 evidence_by_case[item.result.case_id].append(item)
 
+        setup_evidence = (
+            SetupEvidence(setup_result, store.calls_for_run(setup_result.run_id))
+            if setup_result is not None
+            else None
+        )
         cases_by_id = {case.id: case for case in suite.cases}
         signals = {
             score.case_id: case_signals(
@@ -249,10 +261,11 @@ def build_report_data(
         suite=suite_name,
         started_at=started_at,
         finished_at=finished_at,
-        exit_code=exit_code(scores),
+        exit_code=exit_code(scores) if exit_code_override is None else exit_code_override,
         scores=scores,
         evidence=evidence,
         signals=signals,
+        setup=setup_evidence,
     )
 
 
@@ -307,6 +320,12 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     started_at = now_iso()
+    setup_result: SetupResult | None = None
+
+    def remember_setup(result: SetupResult) -> None:
+        nonlocal setup_result
+        setup_result = result
+
     try:
         scores, results = asyncio.run(
             run_suite(
@@ -317,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
                 capture_tool_content=args.capture_tool_content,
                 case_ids=case_ids,
                 repeats=args.repeats,
+                on_setup=remember_setup,
             )
         )
     except UpstreamUnreachable as exc:
@@ -326,10 +346,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"harness error: {exc}", file=sys.stderr)
         if exc.result.stderr_tail:
             print(exc.result.stderr_tail, file=sys.stderr)
-        return EXIT_UNMEASURED
+        setup_result = exc.result
+        scores, results = [], []
+        code = EXIT_UNMEASURED
+    else:
+        code = exit_code(scores)
+
     finished_at = now_iso()
-    print(format_table(scores, results))
-    code = exit_code(scores)
+    if scores or results:
+        print(format_table(scores, results))
 
     if args.report is not None:
         try:
@@ -342,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
                 suite_name=str(args.suite),
                 started_at=started_at,
                 finished_at=finished_at,
+                setup_result=setup_result,
+                exit_code_override=code,
             )
             write_report(args.report, render_report(report_data))
         except (OSError, sqlite3.Error) as exc:

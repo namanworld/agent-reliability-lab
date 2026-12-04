@@ -11,6 +11,8 @@ the ANTHROPIC_BASE_URL environment variable. So pointing ANY Anthropic-SDK agent
 proxy needs no code change:   ANTHROPIC_BASE_URL=http://127.0.0.1:8787
 To group calls into a run, append `/runs/<ULID>` to that base URL. Plain `/v1/messages`
 calls are stored without a run assignment.
+The supported auxiliary endpoints (`/v1/messages/count_tokens`, `/v1/models`, and
+`/v1/models/{model_id}`) are forwarded but not recorded; other endpoints remain unsupported.
 
 KEY CONCEPTS (each one has a test)
 1. Async I/O. While one call waits on the network, the server must keep serving others.
@@ -49,6 +51,7 @@ import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import anyio
 import httpx
@@ -168,17 +171,21 @@ def create_app(
         finally:
             if recorder.run_id is not None:
                 inflight.done(recorder.run_id)
-        
 
-    @app.get("/healthz")
-    async def healthz() -> dict:
-        return {"ok": True, "upstream": upstream}
+    def invalid_run_id_response() -> JSONResponse:
+        return JSONResponse(
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Invalid run ID",
+                },
+            },
+            status_code=400,
+        )
 
-    async def forward(request: Request, run_id: str | None):
-        t0 = time.perf_counter()
-        body = await request.body()
-        if run_id is not None and inflight.is_closed(run_id):
-            return JSONResponse(
+    def closed_run_response() -> JSONResponse:
+        return JSONResponse(
             {
                 "type": "error",
                 "error": {
@@ -188,6 +195,55 @@ def create_app(
             },
             status_code=409,
         )
+
+    async def forward_unrecorded(request: Request, upstream_path: str) -> Response:
+        try:
+            upstream_url = httpx.URL(upstream_path).copy_with(
+                query=request.scope.get("query_string", b"")
+            )
+            response = await client.request(
+                request.method,
+                upstream_url,
+                headers=forward_request_headers(request.headers),
+                content=await request.body(),
+            )
+        except httpx.HTTPError:
+            return JSONResponse(
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "Upstream request failed",
+                    },
+                },
+                status_code=502,
+            )
+        return Response(
+            response.content,
+            status_code=response.status_code,
+            headers=forward_response_headers(response.headers),
+        )
+
+    async def forward_run_auxiliary(
+        request: Request,
+        run_id: str,
+        upstream_path: str,
+    ) -> Response:
+        if not is_ulid(run_id):
+            return invalid_run_id_response()
+        if inflight.is_closed(run_id):
+            return closed_run_response()
+        return await forward_unrecorded(request, upstream_path)
+
+    @app.get("/healthz")
+    async def healthz() -> dict:
+        return {"ok": True, "upstream": upstream}
+
+    async def forward(request: Request, run_id: str | None):
+        t0 = time.perf_counter()
+        body = await request.body()
+        if run_id is not None and inflight.is_closed(run_id):
+            return closed_run_response()
         try:
             parsed = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -330,19 +386,40 @@ def create_app(
     async def messages(request: Request):
         return await forward(request, None)
 
+    @app.post("/v1/messages/count_tokens")
+    async def count_tokens(request: Request):
+        return await forward_unrecorded(request, "/v1/messages/count_tokens")
+
+    @app.get("/v1/models")
+    async def models(request: Request):
+        return await forward_unrecorded(request, "/v1/models")
+
+    @app.get("/v1/models/{model_id}")
+    async def model(model_id: str, request: Request):
+        return await forward_unrecorded(
+            request, f"/v1/models/{quote(model_id, safe='')}"
+        )
+
     @app.post("/runs/{run_id}/v1/messages")
     async def run_messages(run_id: str, request: Request):
         if not is_ulid(run_id):
-            return JSONResponse(
-                {
-                    "type": "error",
-                    "error": {
-                        "type": "invalid_request_error",
-                        "message": "Invalid run ID",
-                    },
-                },
-                status_code=400,
-            )
+            return invalid_run_id_response()
         return await forward(request, run_id)
+
+    @app.post("/runs/{run_id}/v1/messages/count_tokens")
+    async def run_count_tokens(run_id: str, request: Request):
+        return await forward_run_auxiliary(
+            request, run_id, "/v1/messages/count_tokens"
+        )
+
+    @app.get("/runs/{run_id}/v1/models")
+    async def run_models(run_id: str, request: Request):
+        return await forward_run_auxiliary(request, run_id, "/v1/models")
+
+    @app.get("/runs/{run_id}/v1/models/{model_id}")
+    async def run_model(run_id: str, model_id: str, request: Request):
+        return await forward_run_auxiliary(
+            request, run_id, f"/v1/models/{quote(model_id, safe='')}"
+        )
 
     return app

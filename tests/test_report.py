@@ -131,6 +131,20 @@ def test_path_comparison_unavailable_is_said_out_loud(page):
     assert "path comparison unavailable" in visible
 
 
+def test_unsteady_path_report_explains_strict_comparison():
+    score = CaseScore("paths", 2, 2, 1.0, True, {"passed": 2})
+    signals = {
+        "paths": CaseSignals(
+            [Signal("unsteady_path", "paths", None, "2 different tool paths")],
+            path_comparable=True,
+        )
+    }
+    page = render_report(data([], [score], signals, exit_code=0))
+    visible = " ".join(parse(page).text).lower()
+    assert "tool-path comparison is strict" in visible
+    assert "different searches count as different paths even if they reach the same file" in visible
+
+
 def test_model_time_and_wall_time_per_repeat(page):
     visible = " ".join(parse(page).text)
     assert "5.0 s" in visible  # wall time of a repeat
@@ -141,6 +155,19 @@ def test_stderr_and_errors_are_shown_for_crashes_and_harness_errors(page):
     visible = " ".join(parse(page).text)
     assert "Traceback:" in visible
     assert "cannot start agent:" in visible
+
+
+def test_stderr_is_shown_for_timeouts():
+    timeout = rep("timed", 1, "timeout", stderr="last stderr line before timeout")
+    score = CaseScore("timed", 1, 0, 0.0, False, {"timeout": 1})
+    page = render_report(
+        data(
+            [timeout],
+            [score],
+            {"timed": CaseSignals([], path_comparable=True)},
+        )
+    )
+    assert "last stderr line before timeout" in " ".join(parse(page).text)
 
 
 def test_empty_run_still_renders():
