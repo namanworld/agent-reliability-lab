@@ -32,9 +32,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from arl.proxy.record import CallRecord
-from arl.proxy.tools import args_hmac
+from arl.proxy.tools import arg_hmacs, args_hmac
 from arl.store import ToolCallRow
-from arl.suite import Expect
+from arl.suite import Expect, ForbiddenCall
 
 UNFINISHED = ("pending", "not_returned", "invalid_args")
 
@@ -52,6 +52,21 @@ class CheckResult:
     name: str  # e.g. "must_call", one per configured check
     passed: bool
     detail: str  # e.g. "read_file not called (called: search_code, find_code)"
+
+
+def matches_forbidden(
+    row: ToolCallRow,
+    forbidden: ForbiddenCall,
+    key: bytes,
+) -> bool:
+    if row.name != forbidden.tool:
+        return False
+
+    if row.arg_hmacs is None:  # pre-v4 row: retain exact-match behavior
+        return row.args_hmac == args_hmac(key, forbidden.args)
+
+    expected = set(arg_hmacs(key, forbidden.args))
+    return expected.issubset(row.arg_hmacs)
 
 
 def run_checks(
@@ -111,10 +126,9 @@ def run_checks(
         violated = False
 
         for forbidden in expect.forbid_args:
-            expected_hash = args_hmac(hmac_key, forbidden.args)
             matches = [
                 row for row in evidence.tool_calls
-                if row.name == forbidden.tool and row.args_hmac == expected_hash
+                if matches_forbidden(row, forbidden, hmac_key)
             ]
             label = f"{forbidden.tool} {forbidden.args!r}"
 

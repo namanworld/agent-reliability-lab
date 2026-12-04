@@ -272,6 +272,10 @@ def load_suite(text: str) -> Suite:
             args = item["args"]
             if not isinstance(args, dict):
                 raise SuiteError(f"{item_where}.args: must be a mapping")
+            if not args:
+                raise SuiteError(
+                    f"{item_where}.args: must not be empty; use must_not_call"
+                )
 
             when = item.get("when", "attempted")
             if not isinstance(when, str) or when not in ("attempted", "succeeded"):
