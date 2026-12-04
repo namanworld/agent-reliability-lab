@@ -84,6 +84,33 @@ class CaseScore:
     ]  # status -> number of repeats, for every status that occurred
 
 
+@dataclass(frozen=True)
+class SetupResult:
+    run_id: str  # setup's model calls (if any) are stored under their own run, never a case's
+    ok: bool
+    exit_code: int | None
+    wall_ms: float | None
+    stderr_tail: str
+    error: str | None  # why it failed; None when ok
+
+
+class SetupFailed(RuntimeError):
+    """The agent's setup step failed: no case can be measured (exit code 3)."""
+
+    def __init__(self, result: SetupResult):
+        super().__init__(f"agent setup failed: {result.error}")
+        self.result = result
+
+
+def agent_env(agent: AgentSpec, base_env: dict[str, str] | None, base_url: str) -> dict[str, str]:
+    """The environment for one agent process: base, then the suite's env (placeholders
+    filled), then ARL's base URL last, so the suite can never point the agent elsewhere."""
+    env = dict(os.environ) if base_env is None else dict(base_env)
+    env.update({name: fill(value, {BASE_URL_PLACEHOLDER: base_url}) for name, value in agent.env})
+    env["ANTHROPIC_BASE_URL"] = base_url
+    return env
+
+
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
@@ -104,12 +131,7 @@ async def run_repeat(
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
     base_url = run_base_url(proxy_url, run_id)
-    values = {BASE_URL_PLACEHOLDER: base_url}
-
-    agent_env = dict(os.environ) if base_env is None else dict(base_env)
-    agent_env.update({name: fill(value, values) for name, value in agent.env})
-    agent_env["ANTHROPIC_BASE_URL"] = base_url
-    env = agent_env
+    env = agent_env(agent, base_env, base_url)
     argv = build_command(agent, case.question, base_url=base_url)
 
     def result(
@@ -201,6 +223,59 @@ async def run_repeat(
         status = "passed" if passed(list(checks)) else "failed"
 
     return result(status, checks=checks, proc=proc)
+
+
+async def run_setup(
+    agent: AgentSpec,
+    *,
+    proxy_url: str,
+    store: TraceStore,
+    inflight: InflightTracker,
+    base_env: dict[str, str] | None = None,
+    idle_timeout_s: float = 10.0,
+    grace_s: float = 5.0,
+    run_id: str | None = None,
+) -> SetupResult:
+    """Run agent.setup once, through the proxy like a case, with its own timeout and run_id.
+
+    ok only for a clean exit (code 0). Anything else (can't start, non-zero exit, timeout)
+    means the agent may not be ready, so the suite stops with a harness error: measuring
+    cases against an agent whose setup failed would blame the agent for ARL's setup step.
+    """
+    run_id = new_ulid() if run_id is None else run_id
+    base_url = run_base_url(proxy_url, run_id)
+    argv = [fill(part, {BASE_URL_PLACEHOLDER: base_url}) for part in agent.setup]
+    env = agent_env(agent, base_env, base_url)
+
+    proc = None
+    error: str | None = None
+    try:
+        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s)
+    except (FileNotFoundError, PermissionError) as exc:
+        error = f"cannot start setup: {exc}"
+
+    # Same order as run_repeat: let in-flight calls finish recording, then close the run.
+    await inflight.wait_idle(run_id, idle_timeout_s)
+    inflight.close(run_id)
+    try:
+        store.close_run(run_id, now_iso())
+    except Exception:
+        logger.exception("Could not close setup run %s", run_id)
+
+    if proc is not None:
+        if proc.outcome == "timeout":
+            error = f"timed out after {agent.setup_timeout_s:g} s"
+        elif proc.exit_code != 0:
+            error = f"exited with code {proc.exit_code}"
+
+    return SetupResult(
+        run_id=run_id,
+        ok=error is None,
+        exit_code=proc.exit_code if proc is not None else None,
+        wall_ms=proc.wall_ms if proc is not None else None,
+        stderr_tail=proc.stderr_tail if proc is not None else "",
+        error=error,
+    )
 
 
 def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:

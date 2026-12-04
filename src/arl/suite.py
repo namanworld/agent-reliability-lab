@@ -90,6 +90,10 @@ class AgentSpec:
     timeout_s: float
     repeats: int
     env: tuple[tuple[str, str], ...] = ()
+    # Run once before the first case (build an index, download a model, warm a cache), so that
+    # one-off cost isn't counted against every case's timeout. Empty: no setup step.
+    setup: tuple[str, ...] = ()
+    setup_timeout_s: float = 600.0
 
 
 @dataclass(frozen=True)
@@ -175,7 +179,7 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats", "env"},
+        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s"},
         {"command"},
     )
     command = agent_data["command"]
@@ -206,12 +210,24 @@ def load_suite(text: str) -> Suite:
             raise SuiteError(f"agent.env.{name}: must be a string")
         env_items.append((name, value))
 
+    setup: tuple[str, ...] = ()
+    if "setup" in agent_data:
+        setup = _string_tuple(agent_data["setup"], "agent.setup")
+        if not setup:
+            raise SuiteError("agent.setup: must be a non-empty list of strings (or leave it out)")
+        if any(PLACEHOLDER in part for part in setup):
+            raise SuiteError("agent.setup: {question} is not available; setup runs before any case")
+
     agent_repeats = _positive_int(agent_data.get("repeats", 1), "agent.repeats")
     agent = AgentSpec(
         command=tuple(command),
         timeout_s=_positive_number(agent_data.get("timeout_s", 120), "agent.timeout_s"),
         repeats=agent_repeats,
         env=tuple(env_items),
+        setup=setup,
+        setup_timeout_s=_positive_number(
+            agent_data.get("setup_timeout_s", 600), "agent.setup_timeout_s"
+        ),
     )
 
     cases_data = data["cases"]

@@ -44,7 +44,6 @@ from typing import Literal
 from arl.checks import matches_forbidden
 from arl.harness import RepeatResult
 from arl.proxy.record import CallRecord
-from arl.proxy.tools import args_hmac
 from arl.store import ToolCallRow
 from arl.suite import Case
 

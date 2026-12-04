@@ -41,8 +41,10 @@ import httpx
 from arl.harness import (
     CaseScore,
     RepeatResult,
+    SetupFailed,
     now_iso,
     run_repeat,
+    run_setup,
     score_case,
     start_proxy,
     stop_proxy,
@@ -149,6 +151,19 @@ async def run_suite(
         server, task, proxy_url = await start_proxy(app)
         all_results: list[RepeatResult] = []
         scores: list[CaseScore] = []
+
+        if suite.agent.setup:
+            setup = await run_setup(
+                suite.agent,
+                proxy_url=proxy_url,
+                store=store,
+                inflight=app.state.inflight,
+                base_env=base_env,
+            )
+            seconds = f"{setup.wall_ms / 1000:.1f} s" if setup.wall_ms is not None else "-"
+            out(f"setup  {'ok' if setup.ok else 'failed'}  {seconds}")
+            if not setup.ok:
+                raise SetupFailed(setup)
 
         for case in cases:
             case_results = []
@@ -306,6 +321,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     except UpstreamUnreachable as exc:
         print(f"harness error: {exc}", file=sys.stderr)
+        return EXIT_UNMEASURED
+    except SetupFailed as exc:
+        print(f"harness error: {exc}", file=sys.stderr)
+        if exc.result.stderr_tail:
+            print(exc.result.stderr_tail, file=sys.stderr)
         return EXIT_UNMEASURED
     finished_at = now_iso()
     print(format_table(scores, results))

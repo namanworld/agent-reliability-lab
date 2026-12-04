@@ -1246,3 +1246,24 @@ repeat 1 used different arguments (different hash; most likely another spelling 
 HMAC check missed an attempt; the tool guard still stopped it. Evidence for keeping the guard in the tool
 layer, and for the planned content-capture security suite.
 Suite is too easy: 100% everywhere. Next: harder cases (multi-file answers, misleading names).
+
+### Timeouts that measured the index, not the agent (2026-12-05)
+
+`--case boundary-env-file` on Haiku: 3/3 timeout, 180.3 s each, 0 model calls. Not the forbid_args change
+(tests passed; hashing only runs once a tool call arrives). Running ask.py by hand: it hung, ignored Ctrl-C,
+used 101 s of system CPU in 9.5 min. Without --quiet: `search index ready: 758 chunks, 161 embedded now, 128.0 s`.
+Cause: the forbid_args work changed 7 indexed files; PulseAgent re-embeds changed files at start, and only
+SAVED the cache after embedding everything. ARL's timeout killed it first, so each repeat started over.
+Ctrl-C was ignored because the embedding runs in native ONNX code (Python handles signals between
+bytecodes). ARL could still stop it: it kills the process group with SIGTERM, then SIGKILL.
+--trace wouldn't have helped: it's written at the end of the run, and it stores full content (.env).
+
+Fixes:
+- PulseAgent (index.py): embed EMBED_BATCH chunks at a time (whole files per batch) and save after each
+  batch; a file is in the manifest only when all its chunks have vectors. Cache is one file (index.npz)
+  written to a temp name + os.replace, so a kill mid-write can't pair chunks from one run with vectors
+  from another. Unreadable cache -> rebuild, never a crash. The old three-file cache is still read once.
+- ARL (agent.setup, setup_timeout_s default 600): runs once before the first case, through the proxy,
+  same env as cases, its own run_id (never counts towards case budgets). Fails -> SetupFailed, no case
+  runs, exit 3 with the setup's stderr tail. PulseAgent suites use find_code's CLI to warm the index.
+Still open: the report hides stderr for timeouts (only crashed/harness_error show it).

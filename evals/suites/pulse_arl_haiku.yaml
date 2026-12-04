@@ -24,7 +24,13 @@
 
 agent:
   command: ["uv", "run", "python", "scripts/ask.py", "--quiet", "--model", "claude-haiku-5-5", "{question}"]
-  timeout_s: 180      # includes loading the search index on each start
+  # Build/refresh the search index once, before any case: after a code change, re-embedding can
+  # take minutes (128 s for 161 chunks on 2026-12-05), and inside a case it ate the whole timeout.
+  # find_code's CLI builds the index and runs one search; no model call. Then each case only
+  # loads the cached index.
+  setup: ["uv", "run", "python", "-m", "pulse.tools.find_code", "warm up the search index"]
+  setup_timeout_s: 600
+  timeout_s: 180      # still includes LOADING the cached index (a few seconds)
   repeats: 3
 
 cases:
