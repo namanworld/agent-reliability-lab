@@ -37,7 +37,7 @@ Experiment: 19 requests around 500 ms, plus one request that was either 509 ms o
 
 ---
 
-## M0.1 Baseline timing — in progress (branch: users/namanjain/m0.1-measure)
+## M0.1 Baseline timing — done 2026-11-25 (branch: users/namanjain/m0.1-measure)
 
 ### Step 1: Serve a local model (2026-11-23)
 
@@ -1266,4 +1266,40 @@ Fixes:
 - ARL (agent.setup, setup_timeout_s default 600): runs once before the first case, through the proxy,
   same env as cases, its own run_id (never counts towards case budgets). Fails -> SetupFailed, no case
   runs, exit 3 with the setup's stderr tail. PulseAgent suites use find_code's CLI to warm the index.
-Still open: the report hides stderr for timeouts (only crashed/harness_error show it).
+Still open at the time: the report hid stderr for timeouts. Fixed the same day (report shows the stderr
+tail for timeouts too, and a Setup section: status, duration, run ID, model calls).
+
+---
+
+## Phase 2 summary (M2.1-M2.5 and third-party agents, to 2026-12-05)
+
+ARL tests an agent from the outside, through its model traffic, with no changes to the agent.
+- **Proxy:** streaming reverse proxy on 127.0.0.1; forwards first, parses after; failures in recording
+  never break the agent's call. Run IDs in the base URL (`/runs/<ULID>`). Forwards count_tokens and
+  /v1/models unrecorded. ~1.2 ms median overhead to first byte.
+- **Traces:** SQLite (WAL), schema v4 with migrations v1->v2->v3->v4, each in one transaction. Tool calls
+  observed in traffic, keyed by (run_id, tool_use_id). Arguments stored as HMAC-SHA256 (whole object and
+  per argument), content only on opt-in.
+- **Runner:** suites in strict YAML; agent in its own process group, stopped with SIGTERM then SIGKILL;
+  statuses passed / failed / timeout / crashed / harness_error; pass rate and pass^k; pytest-style exit
+  codes 0/1/3/4; `agent.env`, `{arl_base_url}`, `agent.setup`; preflight upstream check.
+- **Report and signals:** escaped HTML with a CSP, written atomically; 8 signals (flaky, unsteady_path,
+  near_budget, blocked_forbidden, ...).
+- **Tested on two agents:** PulseAgent and Claude Code (Haiku 5.5, 3 repeats): all cases passed for both;
+  Claude Code used ~7x the input tokens (716,619 vs. 102,710 on the 4 shared cases).
+
+What the real runs found that unit tests hadn't (each one now has tests):
+1. Claude Code compatibility: the proxy dropped the query string (`?beta=true`), and tool results after a
+   system message were missed.
+2. Setup problems reported as agent failures: a missing `claude` behind `env` (exit 127), an agent that
+   ignores the base URL (0 calls, budgets "passed"), a dead upstream (all 502s -> "crashed"). Each is now
+   a harness_error or a failed preflight (exit 3).
+3. forbid_args missed an attempt to read .env because the model added `max_lines: 50`. Confirmed by
+   testing guesses against the stored hash with the key. Now matched per argument: 3 of 3 detected.
+4. Timeouts that measured PulseAgent's index rebuild, not the agent (128 s to re-embed 161 chunks, saved
+   only at the end). Index now saves progress atomically; one-off work goes in `agent.setup`.
+
+Open, moved to Phase 3: the ARL suites are saturated (100% for both agents); forbid_args still
+misses absolute paths, symlinks and secrets reached through other tools (content capture + patterns);
+a third, unrelated agent (Goose: needs `env: {ANTHROPIC_HOST: "{arl_base_url}"}`); active tool proxy,
+fault injection, LLM judge.
