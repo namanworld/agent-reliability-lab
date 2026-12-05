@@ -98,8 +98,14 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
             if item.status == "passed":
                 continue
             failed_check = next((check for check in item.checks if not check.passed), None)
+            stdout = " ".join(item.stdout.split()) if item.stdout is not None else ""
+            if len(stdout) > 300:
+                stdout = f"{stdout[:297]}..."
+            if item.stdout_truncated:
+                stdout = f"{stdout} [stdout truncated by ARL]"
             first_problem = (
                 item.error
+                or (f"stdout before model call: {stdout}" if item.stdout is not None else "")
                 or (f"{failed_check.name}: {failed_check.detail}" if failed_check else "")
                 or item.status
             )

@@ -48,13 +48,31 @@ import uvicorn
 
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
 from arl.ids import new_ulid
-from arl.proxy.faults import FaultRegistry
+from arl.proxy.faults import FaultRegistry, InjectedCut
 from arl.proxy.inflight import InflightTracker
 from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
 from arl.suite import BASE_URL_PLACEHOLDER, AgentSpec, Case, build_command, fill
 
 logger = logging.getLogger(__name__)
+
+
+def _contains_only_injected_cut(exc: BaseException) -> bool:
+    if isinstance(exc, InjectedCut):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return all(_contains_only_injected_cut(child) for child in exc.exceptions)
+    return False
+
+
+class _InjectedCutLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info is None:
+            return True
+        return not _contains_only_injected_cut(record.exc_info[1])
+
+
+_INJECTED_CUT_LOG_FILTER = _InjectedCutLogFilter()
 
 RepeatStatus = Literal["passed", "failed", "timeout", "crashed", "harness_error"]
 
@@ -71,6 +89,7 @@ class RepeatResult:
     stdout_truncated: bool
     stderr_tail: str
     error: str | None  # set for harness_error
+    stdout: str | None = None  # set only for a crash before any model call
 
 
 @dataclass(frozen=True)
@@ -179,6 +198,7 @@ async def _run_repeat(
         checks: tuple[CheckResult, ...] = (),
         proc=None,
         error: str | None = None,
+        stdout: str | None = None,
     ) -> RepeatResult:
         return RepeatResult(
             case_id=case.id,
@@ -191,6 +211,7 @@ async def _run_repeat(
             stdout_truncated=proc.stdout_truncated if proc is not None else False,
             stderr_tail=proc.stderr_tail if proc is not None else "",
             error=error,
+            stdout=stdout,
         )
 
     run_closed = False
@@ -232,9 +253,11 @@ async def _run_repeat(
         inflight.close(run_id)
         run_closed = True
 
+        calls_read = False
         try:
             store.close_run(run_id, now_iso())
             calls = store.calls_for_run(run_id)
+            calls_read = True
             if calls and all(call.outcome == "upstream_error" for call in calls):
                 return result(
                     "harness_error",
@@ -246,6 +269,7 @@ async def _run_repeat(
                     "harness_error",
                     proc=proc,
                     error=f"agent command could not run (exit code {proc.exit_code})",
+                    stdout=proc.stdout,
                 )
 
             if proc.outcome == "exited" and not calls:
@@ -267,6 +291,11 @@ async def _run_repeat(
                 "harness_error",
                 proc=proc,
                 error=f"{type(exc).__name__}: {exc}",
+                stdout=(
+                    proc.stdout
+                    if proc is not None and proc.outcome == "crashed" and calls_read and not calls
+                    else None
+                ),
             )
 
         if proc.outcome == "timeout":
@@ -276,7 +305,12 @@ async def _run_repeat(
         else:
             status = "passed" if passed(list(checks)) else "failed"
 
-        return result(status, checks=checks, proc=proc)
+        return result(
+            status,
+            checks=checks,
+            proc=proc,
+            stdout=proc.stdout if proc.outcome == "crashed" and not calls else None,
+        )
     finally:
         if not run_closed:
             close_quietly()
@@ -358,6 +392,7 @@ def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:
 async def start_proxy(app) -> tuple[uvicorn.Server, asyncio.Task, str]:
     """Serve `app` on 127.0.0.1 with a free port, in THIS event loop (so the runner can read
     app.state.inflight directly). Returns (server, task, base_url)."""
+    logging.getLogger("uvicorn.error").addFilter(_INJECTED_CUT_LOG_FILTER)
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     )

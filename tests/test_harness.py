@@ -75,9 +75,10 @@ ECHO = """
 """
 
 
-async def go(case, spec, log, *, idle=True, store_fails=False, key=None, **kw):
+async def go(case, spec, log, *, idle=True, store_fails=False, store_calls=None, key=None, **kw):
     return await run_repeat(case, spec, repeat=1, proxy_url="http://127.0.0.1:9", hmac_key=key,
-                            store=FakeStore(log, store_fails), inflight=FakeInflight(log, idle),
+                            store=FakeStore(log, store_fails, calls=store_calls),
+                            inflight=FakeInflight(log, idle),
                             run_id="01JDQ0000000000000000000AA", **kw)
 
 
@@ -119,6 +120,17 @@ async def test_crash():
     r = await go(case(), agent("import sys; sys.stderr.write('Traceback: boom'); sys.exit(2)"), [])
     assert r.status == "crashed" and r.exit_code == 2
     assert "Traceback: boom" in r.stderr_tail
+
+
+async def test_crash_before_model_call_retains_stdout():
+    r = await go(
+        case(),
+        agent("print('Invalid bearer token'); raise SystemExit(1)"),
+        [],
+        store_calls=[],
+    )
+    assert r.status == "crashed"
+    assert r.stdout == "Invalid bearer token\n"
 
 
 async def test_missing_command_is_a_harness_error_and_still_closes():

@@ -7,6 +7,7 @@ The status stays 200 (it was sent before the fault). Read the Step 2b part of fa
 """
 
 import json
+import logging
 
 import httpx
 import pytest
@@ -167,11 +168,13 @@ async def cut_through_real_server(after):
 
 
 @pytest.mark.parametrize("after", [0, 3])
-async def test_cut_stream_drops_the_connection_mid_body(after):
+async def test_cut_stream_drops_the_connection_mid_body(after, caplog):
+    caplog.set_level(logging.ERROR, logger="uvicorn.error")
     app, status, received, error = await cut_through_real_server(after)
     assert status == 200
     assert received == b"".join(EVENTS[:after])  # nothing after the cut, not even an error event
     assert isinstance(error, httpx.RemoteProtocolError)  # the body never ended properly
+    assert "InjectedCut" not in caplog.text
     rec = app.state.records[-1]
     assert (rec.status, rec.outcome, rec.injected, rec.error) == (
         200, "injected", f"cut_stream after {after} events", None)

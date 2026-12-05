@@ -11,8 +11,8 @@ WHAT'S IN IT
                      bytes), checks (pass/fail + detail), and for harness_error / crashed / timeout:
                      error and stderr tail in <pre>
     setup        status, duration, run id, model call count, and failure details when present
-    NOT in it    the agent's answer. RepeatResult doesn't keep stdout, on purpose: same
-                 data-minimization rule as the trace (no content by default).
+    NOT in it    the agent's answer. RepeatResult retains stdout only when an agent crashes
+                 before making a model call, to expose startup/authentication errors.
 
 SECURITY: THE REPORT SHOWS TEXT THE AGENT CONTROLS (each rule has a test)
     stderr tails, check details (which quote tool names and limits), tool names (from model
@@ -239,6 +239,11 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                     page.append(f"<p>Error: {esc(result.error)}</p>")
                 if result.stderr_tail:
                     page.append(f"<pre>{esc(result.stderr_tail)}</pre>")
+            if result.stdout is not None and not item.calls:
+                page.append("<h3>Agent stdout before any model call</h3>")
+                page.append(f"<pre>{esc(result.stdout)}</pre>")
+                if result.stdout_truncated:
+                    page.append("<p>stdout was truncated by ARL.</p>")
 
             page.append("</details>")
 

@@ -44,8 +44,10 @@ def test_exit_code(scores, code):
     assert exit_code(scores) == code
 
 
-def rr(case_id, repeat, status, checks=(), error=None):
-    return RepeatResult(case_id, repeat, "R", status, checks, 0, 1.0, False, "", error)
+def rr(case_id, repeat, status, checks=(), error=None, stdout=None):
+    return RepeatResult(
+        case_id, repeat, "R", status, checks, 0, 1.0, False, "", error, stdout=stdout
+    )
 
 
 def test_format_table():
@@ -72,6 +74,22 @@ def test_format_table():
     assert good.rstrip().endswith("passed 2")  # no problem column content when all passed
     # columns line up: every case's pass^k column starts at the same position
     assert len({line.index(word) for line, word in zip(lines[1:], ["yes", "no", "n/a"], strict=True)}) == 1
+
+
+def test_format_table_shows_stdout_for_a_pre_call_crash():
+    text = format_table(
+        [score("auth", 1, 0, {"crashed": 1})],
+        [
+            rr(
+                "auth",
+                1,
+                "crashed",
+                (CheckResult("answer_contains", False, "missing: expected answer"),),
+                stdout="Invalid bearer token",
+            )
+        ],
+    )
+    assert "stdout before model call: Invalid bearer token" in text
 
 
 @pytest.fixture
