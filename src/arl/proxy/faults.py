@@ -90,7 +90,7 @@ def status_fault_response(fault: Fault) -> JSONResponse:
 
 
 class EventSplitter:
-    """Cut a byte stream into whole SSE events, byte for byte. YOUR TASK.
+    """Split a byte stream into complete SSE events without changing any bytes.
 
     feed(chunk) returns the events completed so far, each WITH its terminating blank line
     (b"\n\n", or b"\r\n\r\n": split at whichever comes first), and keeps the rest for later.

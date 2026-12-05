@@ -25,16 +25,8 @@ THE THREE THINGS THAT GO WRONG WITH SUBPROCESSES (each has a test)
 
 macOS and Linux only (process groups work differently on Windows).
 
-YOUR TASK
-Implement run_process (and the small helpers you want). Run:
-    uv run pytest tests/test_runner_process.py -v
-HINTS
-- asyncio.create_subprocess_exec(*argv, stdin=DEVNULL, stdout=PIPE, stderr=PIPE, env=env,
-  start_new_session=True). With start_new_session the group id equals proc.pid.
-- Read both pipes concurrently (two tasks), each reading chunks with `await stream.read(65536)`
-  until b"" (end of file).
-- Don't use asyncio.wait_for(proc.wait(), ...) to detect the exit (trap 4).
-- After killing, still await proc.wait() and the two reader tasks, so nothing is left running.
+`run_process` starts the agent in its own process group, captures bounded output, enforces its
+timeout, and cleans up the process group before returning the result.
 """
 
 from __future__ import annotations

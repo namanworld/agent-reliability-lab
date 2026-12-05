@@ -35,8 +35,8 @@ WRITING THE FILE
     target: a reader (or a CI artifact upload) never sees a half-written report, and a crash
     leaves the previous report intact. Same idea as atomic migrations, for files.
 
-YOUR TASK
-Implement render_report and write_report. Run:  uv run pytest tests/test_report.py -v
+REPORT FUNCTIONS
+`render_report` builds the escaped standalone HTML report, and `write_report` saves it atomically.
 """
 
 from __future__ import annotations

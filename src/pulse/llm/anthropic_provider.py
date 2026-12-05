@@ -131,7 +131,7 @@ class MidStreamError(Exception):
 
 
 def is_retryable_mid_stream(exc: BaseException) -> bool:
-    """YOUR TASK. True for errors worth sending the same request again:
+    """Return whether a mid-stream error is safe to retry for the same request:
     - transport errors: httpx2.TransportError (what the SDK raises when the stream is cut), httpx.TransportError,
       anthropic.APIConnectionError
     - anthropic.APIStatusError whose BODY error type is in RETRYABLE_ERROR_TYPES. A mid-stream `event: error`

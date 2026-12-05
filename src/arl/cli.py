@@ -18,13 +18,9 @@ EXIT CODES (same idea as pytest's; CI acts on them)
     4  usage error: bad suite file, unreadable key
     If there are both failures and unmeasured cases: 1 (a failure is real evidence).
 
-YOUR TASK
-Implement exit_code, format_table, run_suite and main. Then register the command in
-pyproject.toml:
-    [project.scripts]
-    arl = "arl.cli:main"
-(the generated `arl` script calls sys.exit(main()), so main RETURNS the code). Run:
-    uv run pytest tests/test_cli.py -v
+COMMAND FUNCTIONS
+`exit_code` maps suite results to process exit codes, `format_table` presents scores, `run_suite`
+executes the suite, and `main` parses arguments and returns the exit code.
 """
 
 from __future__ import annotations

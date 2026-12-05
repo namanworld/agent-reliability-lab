@@ -37,8 +37,7 @@ MESSAGES are for humans and include the numbers: "used 6 of 6 model calls",
 "read_file attempted 1x, blocked 1x", "model calls ranged 4-6 across 3 passed repeats",
 "3 passed repeats took 2 different tool paths". (Tests check a few key words, not exact text.)
 
-YOUR TASK
-Implement case_signals. Run:  uv run pytest tests/test_signals.py -v
+`case_signals` derives case- and repeat-level signals from run evidence, outcomes, and budgets.
 """
 
 from __future__ import annotations
