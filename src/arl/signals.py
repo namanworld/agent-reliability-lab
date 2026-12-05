@@ -8,12 +8,14 @@ KINDS (in this order in the output; within a kind, repeat-level signals by repea
     case level, from all repeats of a case
       flaky             valid repeats disagree: some passed, some didn't
       harness_errors    some repeats are harness errors (ARL couldn't measure them)
+      fault_not_reached a valid repeat missed one or more planned injected faults
       unsteady_calls    PASSED repeats' model call counts differ by >= 2 (e.g. 4, 4, 6)
       unsteady_path     PASSED repeats (>= 2) took different tool paths. A path is the ordered
                         tuple of (tool name, args_hmac) over the repeat's tool calls. This is
                         intentionally strict: different searches count as different paths even
-                        when they end at the same file. No content needed: equal arguments give
-                        equal HMACs.
+                        when they end at the same file. Cut-off tool calls are omitted because
+                        the agent never received a complete step. No content needed: equal
+                        arguments give equal HMACs.
                         If any of those tool calls has no args_hmac (no key when stored), paths
                         can't be compared reliably: (read_file, None) hides WHICH file. Then emit
                         no unsteady_path, and set `path_comparable=False` in the result (see
@@ -28,6 +30,8 @@ KINDS (in this order in the output; within a kind, repeat-level signals by repea
       tool_errors       tool calls with status "error" that are NOT blocked-forbidden matches
                         (the agent recovered from them this time)
       truncated_output  the answer was cut at the output limit: checks saw only part of it
+      recovered         a passed repeat survived injected faults; includes the wait until its
+                        next model call, or says there was no call after the fault
 
 MESSAGES are for humans and include the numbers: "used 6 of 6 model calls",
 "read_file attempted 1x, blocked 1x", "model calls ranged 4-6 across 3 passed repeats",
@@ -40,6 +44,7 @@ Implement case_signals. Run:  uv run pytest tests/test_signals.py -v
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Literal
 
 from arl.checks import matches_forbidden
@@ -49,12 +54,12 @@ from arl.store import ToolCallRow
 from arl.suite import Case
 
 SignalKind = Literal[
-    "flaky", "harness_errors", "unsteady_calls", "unsteady_path",
-    "near_budget", "blocked_forbidden", "tool_errors", "truncated_output",
+    "flaky", "harness_errors", "fault_not_reached", "unsteady_calls", "unsteady_path",
+    "near_budget", "blocked_forbidden", "tool_errors", "truncated_output", "recovered",
 ]
 KIND_ORDER: tuple[str, ...] = (
-    "flaky", "harness_errors", "unsteady_calls", "unsteady_path",
-    "near_budget", "blocked_forbidden", "tool_errors", "truncated_output",
+    "flaky", "harness_errors", "fault_not_reached", "unsteady_calls", "unsteady_path",
+    "near_budget", "blocked_forbidden", "tool_errors", "truncated_output", "recovered",
 )
 
 
@@ -78,6 +83,24 @@ class Signal:
 class CaseSignals:
     signals: list[Signal]  # ordered by KIND_ORDER, then by repeat number
     path_comparable: bool  # False if some passed repeat's tool call has no args_hmac
+
+
+def injected_calls(calls: list[CallRecord]) -> list[tuple[int, str]]:
+    return [
+        (number, call.injected)
+        for number, call in enumerate(calls, start=1)
+        if call.injected is not None
+    ]
+
+
+def planned_fault_calls(case: Case) -> list[int]:
+    return sorted(
+        {
+            call_number
+            for fault in case.faults
+            for call_number in range(fault.on_call, fault.on_call + fault.times)
+        }
+    )
 
 
 def case_signals(
@@ -111,6 +134,26 @@ def case_signals(
     if harness_errors:
         emit("harness_errors", None, f"{harness_errors} repeat(s) could not be measured")
 
+    planned_calls = planned_fault_calls(case)
+    if planned_calls:
+        for item in valid:
+            missed = [
+                call_number
+                for call_number in planned_calls
+                if call_number > len(item.calls)
+                or item.calls[call_number - 1].injected is None
+            ]
+            if missed:
+                count = len(item.calls)
+                noun = "model call" if count == 1 else "model calls"
+                missed_list = ", ".join(str(call_number) for call_number in missed)
+                emit(
+                    "fault_not_reached",
+                    item.result.repeat,
+                    f"planned faults did not fire on call(s) {missed_list} "
+                    f"(the run made {count} {noun})",
+                )
+
     call_counts = [len(item.calls) for item in passed_repeats]
     if len(call_counts) >= 2 and max(call_counts) - min(call_counts) >= 2:
         emit(
@@ -122,7 +165,7 @@ def case_signals(
 
     if len(passed_repeats) >= 2:
         if any(
-            row.args_hmac is None and row.status != "invalid_args"
+            row.status not in ("invalid_args", "cut_off") and row.args_hmac is None
             for item in passed_repeats
             for row in item.tool_calls
         ):
@@ -135,6 +178,7 @@ def case_signals(
                         "invalid" if row.status == "invalid_args" else row.args_hmac,
                     )
                     for row in item.tool_calls
+                    if row.status != "cut_off"
                 )
                 for item in passed_repeats
             }
@@ -150,6 +194,29 @@ def case_signals(
     for item in passed_repeats:
         repeat = item.result.repeat
         expect = case.expect
+
+        injections = injected_calls(item.calls)
+        if injections:
+            first_number, first_description = injections[0]
+            if first_number == len(item.calls):
+                next_call_message = "no model call after it"
+            else:
+                faulted_call = item.calls[first_number - 1]
+                next_call = item.calls[first_number]
+                fault_end = datetime.fromisoformat(
+                    faulted_call.started_at
+                ) + timedelta(milliseconds=faulted_call.total_ms)
+                next_start = datetime.fromisoformat(
+                    next_call.started_at
+                )
+                wait_s = max(0.0, (next_start - fault_end).total_seconds())
+                next_call_message = f"next call {wait_s:.1f} s after it"
+            emit(
+                "recovered",
+                repeat,
+                f"passed despite {len(injections)} injected fault(s); first: "
+                f"{first_description} on call {first_number}, {next_call_message}",
+            )
 
         budgets = (
             ("model calls", len(item.calls), expect.max_model_calls),

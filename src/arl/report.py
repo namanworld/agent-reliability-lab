@@ -7,8 +7,9 @@ WHAT'S IN IT
                  and the case has >= 2 passed repeats); unsteady_path explains its strict
                  ordered tool-name/argument-hash comparison, then one block per repeat:
                    status, run id, wall time vs model time (sum of its calls' total_ms),
-                   model calls, tool calls (name, status, result bytes), checks (pass/fail +
-                   detail), and for harness_error / crashed / timeout: error and stderr tail in <pre>
+                     model calls (with injected faults noted), tool calls (name, status, result
+                     bytes), checks (pass/fail + detail), and for harness_error / crashed / timeout:
+                     error and stderr tail in <pre>
     setup        status, duration, run id, model call count, and failure details when present
     NOT in it    the agent's answer. RepeatResult doesn't keep stdout, on purpose: same
                  data-minimization rule as the trace (no content by default).
@@ -48,7 +49,7 @@ from pathlib import Path
 
 from arl.harness import CaseScore, RepeatResult, SetupResult
 from arl.proxy.record import CallRecord
-from arl.signals import CaseSignals, RepeatEvidence
+from arl.signals import CaseSignals, RepeatEvidence, injected_calls
 
 ALLOWED_TAGS = frozenset({
     "html", "head", "meta", "title", "style", "body", "header", "main", "section", "h1", "h2",
@@ -80,6 +81,16 @@ class ReportData:
     evidence: list[RepeatEvidence]  # every repeat of every case
     signals: dict[str, CaseSignals]  # case_id -> its signals
     setup: SetupEvidence | None = None
+
+
+def injected_note(calls: list[CallRecord]) -> str:
+    injections = injected_calls(calls)
+    if not injections:
+        return ""
+    details = ", ".join(
+        f"call {number} {description}" for number, description in injections
+    )
+    return f" ({len(injections)} injected: {details})"
 
 
 def render_report(data: ReportData) -> str:
@@ -195,7 +206,8 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                 f"<summary>Repeat {esc(result.repeat)}: {esc(result.status)}</summary>",
                 (f"<p>Run: {esc(result.run_id)}; wall time: {esc(wall)}; "
                 f"model time: {esc(f'{model_ms / 1000:.1f} s')}</p>"),
-                (f"<p>Model calls: {esc(len(item.calls))}; "
+                (f"<p>Model calls: {esc(len(item.calls))}"
+                f"{esc(injected_note(item.calls))}; "
                 f"tool calls: {esc(len(item.tool_calls))}</p>"),
             ])
 
