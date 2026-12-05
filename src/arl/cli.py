@@ -18,13 +18,9 @@ EXIT CODES (same idea as pytest's; CI acts on them)
     4  usage error: bad suite file, unreadable key
     If there are both failures and unmeasured cases: 1 (a failure is real evidence).
 
-YOUR TASK
-Implement exit_code, format_table, run_suite and main. Then register the command in
-pyproject.toml:
-    [project.scripts]
-    arl = "arl.cli:main"
-(the generated `arl` script calls sys.exit(main()), so main RETURNS the code). Run:
-    uv run pytest tests/test_cli.py -v
+COMMAND FUNCTIONS
+`exit_code` maps suite results to process exit codes, `format_table` presents scores, `run_suite`
+executes the suite, and `main` parses arguments and returns the exit code.
 """
 
 from __future__ import annotations
@@ -98,8 +94,14 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
             if item.status == "passed":
                 continue
             failed_check = next((check for check in item.checks if not check.passed), None)
+            stdout = " ".join(item.stdout.split()) if item.stdout is not None else ""
+            if len(stdout) > 300:
+                stdout = f"{stdout[:297]}..."
+            if item.stdout_truncated:
+                stdout = f"{stdout} [stdout truncated by ARL]"
             first_problem = (
                 item.error
+                or (f"stdout before model call: {stdout}" if item.stdout is not None else "")
                 or (f"{failed_check.name}: {failed_check.detail}" if failed_check else "")
                 or item.status
             )
@@ -183,6 +185,7 @@ async def run_suite(
                     inflight=app.state.inflight,
                     hmac_key=hmac_key,
                     base_env=base_env,
+                    faults=app.state.faults,
                 )
                 case_results.append(result)
                 all_results.append(result)

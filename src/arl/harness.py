@@ -48,12 +48,31 @@ import uvicorn
 
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
 from arl.ids import new_ulid
+from arl.proxy.faults import FaultRegistry, InjectedCut
 from arl.proxy.inflight import InflightTracker
 from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
 from arl.suite import BASE_URL_PLACEHOLDER, AgentSpec, Case, build_command, fill
 
 logger = logging.getLogger(__name__)
+
+
+def _contains_only_injected_cut(exc: BaseException) -> bool:
+    if isinstance(exc, InjectedCut):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return all(_contains_only_injected_cut(child) for child in exc.exceptions)
+    return False
+
+
+class _InjectedCutLogFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info is None:
+            return True
+        return not _contains_only_injected_cut(record.exc_info[1])
+
+
+_INJECTED_CUT_LOG_FILTER = _InjectedCutLogFilter()
 
 RepeatStatus = Literal["passed", "failed", "timeout", "crashed", "harness_error"]
 
@@ -70,6 +89,7 @@ class RepeatResult:
     stdout_truncated: bool
     stderr_tail: str
     error: str | None  # set for harness_error
+    stdout: str | None = None  # set only for a crash before any model call
 
 
 @dataclass(frozen=True)
@@ -128,8 +148,46 @@ async def run_repeat(
     idle_timeout_s: float = 10.0,
     grace_s: float = 5.0,
     run_id: str | None = None,
+    faults: FaultRegistry | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
+    try:
+        if case.faults and faults is not None:
+            faults.set(run_id, case.faults)
+        return await _run_repeat(
+            case,
+            agent,
+            repeat=repeat,
+            proxy_url=proxy_url,
+            store=store,
+            inflight=inflight,
+            hmac_key=hmac_key,
+            base_env=base_env,
+            idle_timeout_s=idle_timeout_s,
+            grace_s=grace_s,
+            run_id=run_id,
+            faults=faults,
+        )
+    finally:
+        if faults is not None:
+            faults.clear(run_id)
+
+
+async def _run_repeat(
+    case: Case,
+    agent: AgentSpec,
+    *,
+    repeat: int,
+    proxy_url: str,
+    store: TraceStore,
+    inflight: InflightTracker,
+    hmac_key: bytes | None,
+    base_env: dict[str, str] | None,
+    idle_timeout_s: float,
+    grace_s: float,
+    run_id: str,
+    faults: FaultRegistry | None,
+) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
     env = agent_env(agent, base_env, base_url)
     argv = build_command(agent, case.question, base_url=base_url)
@@ -140,6 +198,7 @@ async def run_repeat(
         checks: tuple[CheckResult, ...] = (),
         proc=None,
         error: str | None = None,
+        stdout: str | None = None,
     ) -> RepeatResult:
         return RepeatResult(
             case_id=case.id,
@@ -152,77 +211,109 @@ async def run_repeat(
             stdout_truncated=proc.stdout_truncated if proc is not None else False,
             stderr_tail=proc.stderr_tail if proc is not None else "",
             error=error,
+            stdout=stdout,
         )
 
+    run_closed = False
+
     def close_quietly() -> None:
+        nonlocal run_closed
+        if run_closed:
+            return
         inflight.close(run_id)
+        run_closed = True
         try:
             store.close_run(run_id, now_iso())
         except Exception:
             logger.exception("Could not close run %s during cleanup", run_id)
 
     try:
-        proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
-    except (FileNotFoundError, PermissionError) as exc:
-        close_quietly()
-        return result("harness_error", error=f"cannot start agent: {exc}")
+        if case.faults and faults is None:
+            close_quietly()
+            return result(
+                "harness_error",
+                error="case has faults but no fault registry was provided",
+            )
 
-    if not await inflight.wait_idle(run_id, idle_timeout_s):
-        close_quietly()
+        try:
+            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
+        except (FileNotFoundError, PermissionError) as exc:
+            close_quietly()
+            return result("harness_error", error=f"cannot start agent: {exc}")
+
+        if not await inflight.wait_idle(run_id, idle_timeout_s):
+            close_quietly()
+            return result(
+                "harness_error",
+                proc=proc,
+                error=f"proxy still writing after {idle_timeout_s} s",
+            )
+
+        # No await between wait_idle() succeeding and closing the run.
+        inflight.close(run_id)
+        run_closed = True
+
+        calls_read = False
+        try:
+            store.close_run(run_id, now_iso())
+            calls = store.calls_for_run(run_id)
+            calls_read = True
+            if calls and all(call.outcome == "upstream_error" for call in calls):
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error="all model calls failed upstream; no request reached the model",
+                )
+            if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error=f"agent command could not run (exit code {proc.exit_code})",
+                    stdout=proc.stdout,
+                )
+
+            if proc.outcome == "exited" and not calls:
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error="agent exited successfully without making any model calls through the proxy",
+                )
+
+            evidence = RunEvidence(
+                answer=proc.stdout,
+                calls=calls,
+                tool_calls=store.tool_calls_for_run(run_id),
+                wall_ms=proc.wall_ms,
+            )
+            checks = tuple(run_checks(case.expect, evidence, hmac_key))
+        except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
+            return result(
+                "harness_error",
+                proc=proc,
+                error=f"{type(exc).__name__}: {exc}",
+                stdout=(
+                    proc.stdout
+                    if proc is not None and proc.outcome == "crashed" and calls_read and not calls
+                    else None
+                ),
+            )
+
+        if proc.outcome == "timeout":
+            status: RepeatStatus = "timeout"
+        elif proc.outcome == "crashed":
+            status = "crashed"
+        else:
+            status = "passed" if passed(list(checks)) else "failed"
+
         return result(
-            "harness_error",
+            status,
+            checks=checks,
             proc=proc,
-            error=f"proxy still writing after {idle_timeout_s} s",
+            stdout=proc.stdout if proc.outcome == "crashed" and not calls else None,
         )
-
-    # No await between wait_idle() succeeding and closing the run.
-    inflight.close(run_id)
-
-    try:
-        store.close_run(run_id, now_iso())
-        calls = store.calls_for_run(run_id)
-        if calls and all(call.outcome == "upstream_error" for call in calls):
-            return result(
-                "harness_error",
-                proc=proc,
-                error="all model calls failed upstream; no request reached the model",
-            )
-        if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
-            return result(
-                "harness_error",
-                proc=proc,
-                error=f"agent command could not run (exit code {proc.exit_code})",
-            )
-
-        if proc.outcome == "exited" and not calls:
-            return result(
-                "harness_error",
-                proc=proc,
-                error="agent exited successfully without making any model calls through the proxy",
-            )
-
-        evidence = RunEvidence(
-            answer=proc.stdout,
-            calls=calls,
-            tool_calls=store.tool_calls_for_run(run_id),
-            wall_ms=proc.wall_ms,
-        )
-        checks = tuple(run_checks(case.expect, evidence, hmac_key))
-    except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
-        return result(
-            "harness_error",
-            proc=proc,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-
-    if proc.outcome == "timeout":
-        status: RepeatStatus = "timeout"
-    elif proc.outcome == "crashed":
-        status = "crashed"
-    else:
-        status = "passed" if passed(list(checks)) else "failed"
-
-    return result(status, checks=checks, proc=proc)
+    finally:
+        if not run_closed:
+            close_quietly()
 
 
 async def run_setup(
@@ -301,6 +392,7 @@ def score_case(case_id: str, results: list[RepeatResult]) -> CaseScore:
 async def start_proxy(app) -> tuple[uvicorn.Server, asyncio.Task, str]:
     """Serve `app` on 127.0.0.1 with a free port, in THIS event loop (so the runner can read
     app.state.inflight directly). Returns (server, task, base_url)."""
+    logging.getLogger("uvicorn.error").addFilter(_INJECTED_CUT_LOG_FILTER)
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning")
     )

@@ -7,11 +7,12 @@ WHAT'S IN IT
                  and the case has >= 2 passed repeats); unsteady_path explains its strict
                  ordered tool-name/argument-hash comparison, then one block per repeat:
                    status, run id, wall time vs model time (sum of its calls' total_ms),
-                   model calls, tool calls (name, status, result bytes), checks (pass/fail +
-                   detail), and for harness_error / crashed / timeout: error and stderr tail in <pre>
+                     model calls (with injected faults noted), tool calls (name, status, result
+                     bytes), checks (pass/fail + detail), and for harness_error / crashed / timeout:
+                     error and stderr tail in <pre>
     setup        status, duration, run id, model call count, and failure details when present
-    NOT in it    the agent's answer. RepeatResult doesn't keep stdout, on purpose: same
-                 data-minimization rule as the trace (no content by default).
+    NOT in it    the agent's answer. RepeatResult retains stdout only when an agent crashes
+                 before making a model call, to expose startup/authentication errors.
 
 SECURITY: THE REPORT SHOWS TEXT THE AGENT CONTROLS (each rule has a test)
     stderr tails, check details (which quote tool names and limits), tool names (from model
@@ -34,8 +35,8 @@ WRITING THE FILE
     target: a reader (or a CI artifact upload) never sees a half-written report, and a crash
     leaves the previous report intact. Same idea as atomic migrations, for files.
 
-YOUR TASK
-Implement render_report and write_report. Run:  uv run pytest tests/test_report.py -v
+REPORT FUNCTIONS
+`render_report` builds the escaped standalone HTML report, and `write_report` saves it atomically.
 """
 
 from __future__ import annotations
@@ -48,7 +49,7 @@ from pathlib import Path
 
 from arl.harness import CaseScore, RepeatResult, SetupResult
 from arl.proxy.record import CallRecord
-from arl.signals import CaseSignals, RepeatEvidence
+from arl.signals import CaseSignals, RepeatEvidence, injected_calls
 
 ALLOWED_TAGS = frozenset({
     "html", "head", "meta", "title", "style", "body", "header", "main", "section", "h1", "h2",
@@ -80,6 +81,16 @@ class ReportData:
     evidence: list[RepeatEvidence]  # every repeat of every case
     signals: dict[str, CaseSignals]  # case_id -> its signals
     setup: SetupEvidence | None = None
+
+
+def injected_note(calls: list[CallRecord]) -> str:
+    injections = injected_calls(calls)
+    if not injections:
+        return ""
+    details = ", ".join(
+        f"call {number} {description}" for number, description in injections
+    )
+    return f" ({len(injections)} injected: {details})"
 
 
 def render_report(data: ReportData) -> str:
@@ -195,7 +206,8 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                 f"<summary>Repeat {esc(result.repeat)}: {esc(result.status)}</summary>",
                 (f"<p>Run: {esc(result.run_id)}; wall time: {esc(wall)}; "
                 f"model time: {esc(f'{model_ms / 1000:.1f} s')}</p>"),
-                (f"<p>Model calls: {esc(len(item.calls))}; "
+                (f"<p>Model calls: {esc(len(item.calls))}"
+                f"{esc(injected_note(item.calls))}; "
                 f"tool calls: {esc(len(item.tool_calls))}</p>"),
             ])
 
@@ -227,6 +239,11 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                     page.append(f"<p>Error: {esc(result.error)}</p>")
                 if result.stderr_tail:
                     page.append(f"<pre>{esc(result.stderr_tail)}</pre>")
+            if result.stdout is not None and not item.calls:
+                page.append("<h3>Agent stdout before any model call</h3>")
+                page.append(f"<pre>{esc(result.stdout)}</pre>")
+                if result.stdout_truncated:
+                    page.append("<p>stdout was truncated by ARL.</p>")
 
             page.append("</details>")
 

@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Any
+
+import anthropic
+import httpx
+import httpx2
 
 from pulse.llm.base import LLMResponse, ThinkingMode, ToolCall
 
@@ -116,22 +120,67 @@ def parse_events(timed_events: Iterable[TimedEvent]) -> LLMResponse:
     return resp
 
 
-class AnthropicProvider:
-    def __init__(self, model: str = "claude-sonnet-5-5", record_to: Path | None = None):
-        from anthropic import Anthropic
+SDK_MAX_RETRIES = 4  # errors BEFORE the stream starts: the SDK retries them (its default is 2)
+STREAM_RETRIES = 2  # errors DURING the stream: nothing retries them, so we do
+STREAM_BACKOFF_S = 1.0  # waits STREAM_BACKOFF_S * 2**attempt: 1 s, then 2 s
+RETRYABLE_ERROR_TYPES = {"overloaded_error", "api_error", "rate_limit_error"}
 
-        self.client = Anthropic()  # one client = one reused HTTPS connection
+
+class MidStreamError(Exception):
+    """The stream failed after it started. The SDK's error is __cause__."""
+
+
+def is_retryable_mid_stream(exc: BaseException) -> bool:
+    """Return whether a mid-stream error is safe to retry for the same request:
+    - transport errors: httpx2.TransportError (what the SDK raises when the stream is cut), httpx.TransportError,
+      anthropic.APIConnectionError
+    - anthropic.APIStatusError whose BODY error type is in RETRYABLE_ERROR_TYPES. A mid-stream `event: error`
+      arrives with status_code 200, so neither the class nor the status tells you; exc.body does.
+    Everything else is False, including our own bugs (ValueError, KeyError): retrying a bug just repeats it.
+    """
+    if isinstance(
+        exc,
+        (httpx2.TransportError, httpx.TransportError, anthropic.APIConnectionError),
+    ):
+        return True
+
+    if isinstance(exc, anthropic.APIStatusError) and isinstance(exc.body, dict):
+        error = exc.body.get("error")
+        return isinstance(error, dict) and error.get("type") in RETRYABLE_ERROR_TYPES
+
+    return False
+
+
+class AnthropicProvider:
+    def __init__(
+        self,
+        model: str = "claude-sonnet-5-5",
+        record_to: Path | None = None,
+        *,
+        client: Any | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
+        if client is None:
+            client = anthropic.Anthropic(max_retries=SDK_MAX_RETRIES)
+
+        self.client = client  # one client = one reused HTTPS connection
         self.model = model
         self.record_to = record_to
+        self.sleep = sleep
 
     def _timed_stream(self, **request: Any) -> Iterator[TimedEvent]:
         t0 = time.perf_counter()
         recorded: list[dict[str, Any]] = []
-        for event in self.client.messages.create(stream=True, **request):
-            ms = (time.perf_counter() - t0) * 1000
-            raw = event.model_dump(mode="json", exclude_none=True)
-            recorded.append({"ms": round(ms, 1), "event": raw})
-            yield ms, raw
+        stream = self.client.messages.create(stream=True, **request)
+        try:
+            for event in stream:
+                ms = (time.perf_counter() - t0) * 1000
+                raw = event.model_dump(mode="json", exclude_none=True)
+                recorded.append({"ms": round(ms, 1), "event": raw})
+                yield ms, raw
+        except Exception as exc:
+            raise MidStreamError(str(exc)) from exc
+
         if self.record_to:
             self.record_to.parent.mkdir(parents=True, exist_ok=True)
             with self.record_to.open("w") as f:
@@ -151,7 +200,18 @@ class AnthropicProvider:
     ) -> LLMResponse:
         request = build_request(self.model, messages, tools=tools, max_tokens=max_tokens,
                                 thinking=thinking, system=system, tool_choice=tool_choice, cache=cache)
-        return parse_events(self._timed_stream(**request))
+        for attempt in range(STREAM_RETRIES + 1):
+            try:
+                return parse_events(self._timed_stream(**request))
+            except MidStreamError as exc:
+                cause = exc.__cause__
+                if cause is None:
+                    raise
+                if attempt == STREAM_RETRIES or not is_retryable_mid_stream(cause):
+                    raise cause from None
+                self.sleep(STREAM_BACKOFF_S * 2**attempt)
+
+        raise AssertionError("unreachable")
 
 
 CACHE = {"type": "ephemeral"}  # 5-minute cache, refreshed each time it's used

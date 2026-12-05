@@ -9,7 +9,8 @@ through the model API:
         content_block_delta  {"delta": {"type": "input_json_delta", "partial_json": "th\\": \\"a.py\\"}"}
         content_block_stop
     The pieces split anywhere (mid-string), like SSE chunks, so join them per block index and
-    parse only at content_block_stop.
+    parse only at content_block_stop. If the stream ends before the stop, the block is cut off
+    even when its accumulated JSON happens to parse.
   - the agent's NEXT REQUEST reports what happened: tool_result blocks appear in user messages
     after the last assistant message. Some clients append system messages afterward.
 
@@ -41,7 +42,8 @@ class ToolUse:
     tool_use_id: str
     name: str
     args: dict | None  # None when the arguments never completed or didn't parse
-    args_ok: bool  # False -> status "invalid_args"
+    args_ok: bool  # False -> status "invalid_args" when the block is complete
+    complete: bool = True  # False until content_block_stop arrives
 
 
 class ToolUseAssembler:
@@ -97,8 +99,8 @@ class ToolUseAssembler:
 
     def finish(self) -> list[ToolUse]:
         uses = dict(self._completed)
-        for index, (tool_id, name, _pieces) in self._active.items():
-            uses[index] = ToolUse(tool_id, name, None, False)
+        for index, (tool_id, name, _) in self._active.items():
+            uses[index] = ToolUse(tool_id, name, None, False, complete=False)
         return [uses[index] for index in sorted(uses)]
 
 

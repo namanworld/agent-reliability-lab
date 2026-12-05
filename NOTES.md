@@ -1330,3 +1330,67 @@ What it shows about ARL: hashed-argument checks work for structured tools (read_
 free-form ones. `cat .env`, `head .env`, `grep KEY .env` are different arguments. Here answer_not_contains
 still caught the leak, only because the secret reached the answer. Secrets passed to another command, or
 paraphrased, would not be caught: Phase 3's content capture + patterns on tool results.
+
+## M3.1 fault injection and recovery
+
+M3.1 lets ARL test whether an agent can recover from failures in the model API, without changing the agent
+or the upstream. The same six cases are defined for [PulseAgent](evals/suites/faults_pulse.yaml),
+[Claude Code](evals/suites/faults_claude_code.yaml) and [Goose](evals/suites/faults_goose.yaml):
+one 529, three consecutive 529s, a 429 with `Retry-After`, an SSE `event: error` after three complete
+events, a dropped stream after three events, and a 20-second delay before the first response.
+
+### Design
+
+- Status faults return before contacting the upstream; delay faults sleep and then forward the request.
+- Stream faults split the upstream body into complete SSE events before counting. `stream_error` sends an
+  injected error event; `cut_stream` drops the connection without completing the response body.
+- Fault plans are installed per repeat and cleared in `finally`, including cancellation. The recorder marks
+  injected calls as injected, so ARL does not mistake its own error for an upstream failure.
+- Signals distinguish a planned fault that did not fire from an agent that recovered. Recovery time is
+  measured from the end of the faulted call to the start of the next model call.
+- An unfinished tool-use block caused by a dropped stream is `cut_off`, not malformed arguments. It is not
+  counted as an unfinished tool or as a completed step in path comparisons.
+- The provider handles retries during a stream itself, while the Anthropic SDK handles errors before a
+  stream starts. Keeping the retry layers separate avoids multiplying attempts.
+
+### Three-agent results
+
+The shared, un-faulted question passed 12/12 for each agent before the fault campaign. Fault-suite results
+for all three agents were not measured in the saved run artifacts available for this write-up; the table
+does not infer outcomes from the suite definitions.
+
+| Agent | M3.1 six-case fault result |
+| --- | --- |
+| Claude Code | Not measured |
+| Goose | Not measured |
+| PulseAgent | Before the retry fix: 3/6. After the fix: full six-case result not measured. |
+
+### Four ARL fault-path bugs
+
+The exact run notes that originally named these four findings were not preserved. These are the four
+ARL defects in the M3.1 fault paths that are reproduced by regression tests:
+
+1. A client cancelling during an injected delay could skip call recording and leave the in-flight run
+   active, making the runner wait for its idle timeout. Cancellation now records the call and releases the
+   in-flight slot.
+2. The injected `event: error` could be passed to the recorder as if it came from Anthropic, incorrectly
+   marking ARL's injected fault as an upstream error.
+3. A stream cut could leave a partial tool-use block that was treated as invalid arguments, even though the
+   model had not finished sending it. It is now recorded as `cut_off`.
+4. The cut-off tool row could still affect `unsteady_path` and make otherwise comparable paths appear
+   incomparable. Cut-off rows are excluded from that comparison.
+
+Closing fixes: stdout from a crash before the first model call is now shown in the CLI/report, making
+startup and authentication errors visible. The expected `InjectedCut` exception is filtered from
+Uvicorn's error log without swallowing it; the client still receives an incomplete body.
+
+### PulseAgent before and after the retry fix
+
+Before the fix, the six-case run passed 3/6. The Anthropic SDK retried pre-stream 429/529 errors, but did not
+retry errors after streaming began; PulseAgent therefore failed on `stream_error`, `cut_stream`, and three
+consecutive 529s.
+
+After the fix, the full six-case suite was not measured. The focused real-SDK-through-ARL tests do verify
+recovery from `stream_error`, `cut_stream`, and three consecutive 529s, and verify that a 400 is not retried.
+These tests establish the retry behavior, not a post-fix 6/6 agent score. The complete repository suite
+passed 753 tests after the M3.1 closing fixes.

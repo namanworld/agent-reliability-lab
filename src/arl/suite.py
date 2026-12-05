@@ -76,12 +76,53 @@ class Expect:
     no_unfinished_tools: bool = True
 
 
+# ---------------------------------------------------------------- M3.1: faults (Phase 3)
+#
+#   cases:
+#     - id: survives-overload
+#       question: "What does percentile do?"
+#       faults:
+#         - {on_call: 1, kind: status, status: 529}               # the 1st model call gets a 529
+#         - {on_call: 2, times: 2, kind: status, status: 429, retry_after_s: 2}   # calls 2 and 3
+#         - {on_call: 4, kind: delay, seconds: 20}                # wait 20 s, then forward
+#         - {on_call: 5, kind: stream_error, after_events: 5}     # 5 SSE events, then `event: error`
+#         - {on_call: 6, kind: cut_stream, after_events: 5}       # 5 SSE events, then close the connection
+#
+# on_call counts the run's RECORDED model calls (POST .../v1/messages), from 1. count_tokens and
+# /v1/models are not counted. Deterministic on purpose: every repeat and every agent gets the same
+# fault on the same call, so a difference in results comes from the agent, not from chance.
+
+# The statuses a `status` fault may use, with the error type Anthropic's API sends for each. Agents and
+# SDKs decide whether to retry from the status, this type and headers like retry-after, so the fake
+# error must look like the real one. 400 is here on purpose: it must NOT be retried.
+ERROR_TYPES: dict[int, str] = {
+    400: "invalid_request_error",
+    429: "rate_limit_error",
+    500: "api_error",
+    529: "overloaded_error",
+}
+FAULT_KINDS = ("status", "delay", "stream_error", "cut_stream")
+MAX_FAULT_DELAY_S = 600.0
+
+
+@dataclass(frozen=True)
+class Fault:
+    kind: str  # one of FAULT_KINDS
+    on_call: int  # first model call it applies to, 1-based, within one run
+    times: int = 1  # how many consecutive calls, starting at on_call
+    status: int | None = None  # kind "status" only: a key of ERROR_TYPES
+    retry_after_s: int | None = None  # kind "status" only, optional: send a retry-after header
+    seconds: float | None = None  # kind "delay" only: > 0 and <= MAX_FAULT_DELAY_S
+    after_events: int | None = None  # "stream_error" / "cut_stream" only: SSE events forwarded first (>= 0)
+
+
 @dataclass(frozen=True)
 class Case:
     id: str
     question: str
     repeats: int
     expect: Expect
+    faults: tuple[Fault, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -253,7 +294,7 @@ def load_suite(text: str) -> Suite:
         case_data = _mapping(
             raw_case,
             where,
-            {"id", "question", "repeats", "expect"},
+            {"id", "question", "repeats", "expect", "faults"},
         )
 
         case_id = _nonempty_string(case_data.get("id"), f"{where}.id")
@@ -348,9 +389,111 @@ def load_suite(text: str) -> Suite:
             max_wall_s=max_wall,
             no_unfinished_tools=no_unfinished,
         )
-        cases.append(Case(case_id, question, repeats, expect))
+        faults = parse_faults(case_data["faults"], f"{where}.faults") if "faults" in case_data else ()
+        if expect.max_model_calls is not None and faults:
+            last_faulted_call = max(fault.on_call + fault.times - 1 for fault in faults)
+            if expect.max_model_calls <= last_faulted_call:
+                raise SuiteError(
+                    f"{where}.expect.max_model_calls: must allow a call after the last "
+                    f"injected fault (call {last_faulted_call})"
+                )
+        cases.append(Case(case_id, question, repeats, expect, faults))
 
     return Suite(agent, tuple(cases))
+
+
+def parse_faults(value: object, where: str) -> tuple[Fault, ...]:
+    if not isinstance(value, list):
+        raise SuiteError(f"{where}: must be a list")
+
+    common = {"kind", "on_call", "times"}
+    extra_keys = {
+        "status": {"status", "retry_after_s"},
+        "delay": {"seconds"},
+        "stream_error": {"after_events"},
+        "cut_stream": {"after_events"},
+    }
+    required_keys = {
+        "status": {"status"},
+        "delay": {"seconds"},
+        "stream_error": {"after_events"},
+        "cut_stream": {"after_events"},
+    }
+
+    faults = []
+    intervals = []
+
+    for index, raw in enumerate(value):
+        item_where = f"{where}[{index}]"
+
+        # Check kind before checking whether other keys are allowed.
+        if not isinstance(raw, dict):
+            raise SuiteError(f"{item_where}: must be a mapping")
+        if any(not isinstance(key, str) for key in raw):
+            raise SuiteError(f"{item_where}: keys must be strings")
+
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or kind not in FAULT_KINDS:
+            raise SuiteError(
+                f"{item_where}.kind: must be one of {', '.join(FAULT_KINDS)}"
+            )
+
+        item = _mapping(
+            raw,
+            item_where,
+            common | extra_keys[kind],
+            {"kind", "on_call"} | required_keys[kind],
+        )
+
+        on_call = _positive_int(item["on_call"], f"{item_where}.on_call")
+        times = _positive_int(item.get("times", 1), f"{item_where}.times")
+
+        status: int | None = None
+        retry_after_s: int | None = None
+        seconds: float | None = None
+        after_events: int | None = None
+
+        if kind == "status":
+            status = _positive_int(item["status"], f"{item_where}.status")
+            if status not in ERROR_TYPES:
+                choices = ", ".join(str(code) for code in ERROR_TYPES)
+                raise SuiteError(f"{item_where}.status: must be one of {choices}")
+            if "retry_after_s" in item:
+                retry_after_s = _nonnegative_int(
+                    item["retry_after_s"], f"{item_where}.retry_after_s"
+                )
+        elif kind == "delay":
+            seconds = _positive_number(item["seconds"], f"{item_where}.seconds")
+            if seconds > MAX_FAULT_DELAY_S:
+                raise SuiteError(
+                    f"{item_where}.seconds: must be at most {MAX_FAULT_DELAY_S:g}"
+                )
+        else:
+            after_events = _nonnegative_int(
+                item["after_events"], f"{item_where}.after_events"
+            )
+
+        end_call = on_call + times - 1
+        for previous_start, previous_end in intervals:
+            overlap = max(on_call, previous_start)
+            if overlap <= min(end_call, previous_end):
+                raise SuiteError(
+                    f"{item_where}: call {overlap} already has a fault"
+                )
+        intervals.append((on_call, end_call))
+
+        faults.append(
+            Fault(kind=kind, on_call=on_call, times=times, status=status, retry_after_s=retry_after_s, seconds=seconds, after_events=after_events)
+        )
+
+    return tuple(faults)
+
+
+def fault_for_call(faults: tuple[Fault, ...], call_number: int) -> Fault | None:
+    for fault in faults:
+        if fault.on_call <= call_number < fault.on_call + fault.times:
+            return fault
+    return None
 
 
 def build_command(

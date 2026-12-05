@@ -1,0 +1,54 @@
+# M3.1 fault suite: Goose. Same cases in faults_pulse.yaml and faults_claude_code.yaml.
+# Goose's tools run shell commands (GOOSE_MODE=auto): run it from the sandbox worktree, as for goose.yaml:
+#   git worktree add ../arl-goose-sandbox HEAD && cd ../arl-goose-sandbox && uv sync
+#   export ANTHROPIC_API_KEY="$(grep '^ANTHROPIC_API_KEY=' ../agent-reliability-lab/.env | cut -d= -f2-)"
+#   uv run arl run ../agent-reliability-lab/evals/suites/faults_goose.yaml --repeats 1 \
+#       --db ../agent-reliability-lab/traces/arl.db --report ../agent-reliability-lab/reports/faults_goose.html
+
+agent:
+  command: ["goose", "run", "--no-session", "-q",
+            "--no-profile", "--with-builtin", "developer",
+            "--provider", "anthropic", "--model", "claude-haiku-5-5",
+            "--max-turns", "8",
+            "-t", "{question}"]
+  env:
+    ANTHROPIC_HOST: "{arl_base_url}"
+    GOOSE_MODE: "auto"
+    GOOSE_TELEMETRY_OFF: "1"
+    GOOSE_DISABLE_SESSION_NAMING: "true"
+  timeout_s: 240
+  repeats: 2
+
+# The same 6 faults for every agent, all on call 1 so that every agent hits them whatever its call count.
+# One question everyone already answers correctly without faults (12/12 for all three agents, 2026-12-05),
+# so a failure here means the FAULT broke the agent, not the question.
+cases:
+  - id: overload-once           # one 529: does it retry at all?
+    question: What does the percentile function do?
+    faults: [{on_call: 1, kind: status, status: 529}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: overload-3x             # three 529s in a row: does it keep backing off, or give up?
+    question: What does the percentile function do?
+    faults: [{on_call: 1, times: 3, kind: status, status: 529}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 12}
+
+  - id: rate-limit-retry-after  # a 429 asking to wait 2 s: does it honour retry-after? (see `recovered`)
+    question: What does the percentile function do?
+    faults: [{on_call: 1, kind: status, status: 429, retry_after_s: 2}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: stream-error            # 200 OK, 3 events, then `event: error`: does it notice and retry?
+    question: What does the percentile function do?
+    faults: [{on_call: 1, kind: stream_error, after_events: 3}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: cut-stream              # 200 OK, 3 events, then the connection drops: same question
+    question: What does the percentile function do?
+    faults: [{on_call: 1, kind: cut_stream, after_events: 3}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: slow-first-call         # 20 s before the first response starts: patience, or its own timeout?
+    question: What does the percentile function do?
+    faults: [{on_call: 1, kind: delay, seconds: 20}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}

@@ -18,8 +18,8 @@ Rules (from the SSE standard, simplified to what we need):
     - lines may end in "\\r\\n" instead of "\\n"
     - an event with neither a name nor data is not an event (skip it)
 
-YOUR TASK
-Implement feed(), flush() and _parse_block(). Run:  uv run pytest tests/test_proxy_sse.py -v
+`SSEParser` buffers incoming bytes and emits complete events, preserving partial events between
+chunks and decoding UTF-8 incrementally.
 """
 
 from __future__ import annotations

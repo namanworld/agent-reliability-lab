@@ -171,7 +171,7 @@ def test_v3_file_is_migrated_and_old_rows_have_no_per_argument_hashes(tmp_path):
     assert old.tool_use_id == "toolu_old" and old.arg_hmacs is None
     assert "arg_hmacs" in columns(path, "tool_calls")
     conn = sqlite3.connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()
 
 

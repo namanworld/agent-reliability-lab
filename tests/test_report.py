@@ -47,9 +47,9 @@ def tool(name, status, n):
     return ToolCallRow(f"toolu_{n}", "call", "RUN", name, None, None, status, "response", 120, None, None)
 
 
-def rep(case_id, i, status, *, checks=(), stderr="", error=None, tools=(), n_calls=2):
+def rep(case_id, i, status, *, checks=(), stderr="", error=None, tools=(), n_calls=2, stdout=None):
     result = RepeatResult(case_id, i, f"01JDQ00000000000000000000{i}", status, tuple(checks),
-                          0 if status == "passed" else 1, 5000.0, False, stderr, error)
+                          0 if status == "passed" else 1, 5000.0, False, stderr, error, stdout)
     calls = [make_record(k, run_id=None, id=f"{case_id}{i}c{k}", total_ms=1000.0) for k in range(n_calls)]
     return RepeatEvidence(result, calls, list(tools))
 
@@ -168,6 +168,31 @@ def test_stderr_is_shown_for_timeouts():
         )
     )
     assert "last stderr line before timeout" in " ".join(parse(page).text)
+
+
+def test_pre_call_crash_stdout_is_shown_but_agent_answers_are_not():
+    crash = rep("auth", 1, "crashed", n_calls=0, stdout="Invalid bearer token")
+    score = CaseScore("auth", 1, 0, 0.0, False, {"crashed": 1})
+    page = render_report(
+        data(
+            [crash],
+            [score],
+            {"auth": CaseSignals([], path_comparable=True)},
+        )
+    )
+    assert "Invalid bearer token" in " ".join(parse(page).text)
+
+    answer = rep("answer", 1, "passed", n_calls=1, stdout="private agent answer")
+    score = CaseScore("answer", 1, 1, 1.0, True, {"passed": 1})
+    page = render_report(
+        data(
+            [answer],
+            [score],
+            {"answer": CaseSignals([], path_comparable=True)},
+            exit_code=0,
+        )
+    )
+    assert "private agent answer" not in " ".join(parse(page).text)
 
 
 def test_empty_run_still_renders():

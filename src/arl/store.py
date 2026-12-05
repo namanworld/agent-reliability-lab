@@ -16,7 +16,8 @@ THE DATA MODEL
           model TEXT, stream INTEGER NOT NULL, status INTEGER NOT NULL, outcome TEXT NOT NULL,
           ttft_ms REAL, total_ms REAL NOT NULL, input_tokens INTEGER,
           cache_read_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL,
-          output_tokens INTEGER, stop_reason TEXT, tool_calls TEXT NOT NULL, error TEXT)
+          output_tokens INTEGER, stop_reason TEXT, tool_calls TEXT NOT NULL, error TEXT,
+          injected TEXT)
     index on calls(run_id, started_at): "all calls of run X in order" is the main query.
 
 SQLITE FACTS THAT BITE (each one has a test)
@@ -64,7 +65,7 @@ from arl.proxy.tools import (
     truncate,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -163,6 +164,76 @@ def migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
     try:
         conn.execute("ALTER TABLE tool_calls ADD COLUMN arg_hmacs TEXT")
         conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE calls ADD COLUMN injected TEXT")
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_calls RENAME TO tool_calls_v5")
+        conn.execute("DROP INDEX idx_tool_calls_run_id")
+        conn.execute("DROP INDEX idx_tool_calls_unassigned_id")
+        conn.execute(
+            """
+            CREATE TABLE tool_calls (
+                tool_use_id TEXT NOT NULL,
+                call_id TEXT REFERENCES calls(id),
+                run_id TEXT REFERENCES runs(run_id),
+                name TEXT,
+                args_hmac TEXT,
+                key_id TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending', 'ok', 'error', 'invalid_args', 'not_returned',
+                        'cut_off'
+                    )
+                ),
+                seen_in TEXT NOT NULL CHECK (
+                    seen_in IN ('response', 'history', 'result_only')
+                ),
+                result_bytes INTEGER,
+                args_text TEXT,
+                result_text TEXT,
+                arg_hmacs TEXT,
+                PRIMARY KEY (run_id, tool_use_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_calls (
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text, arg_hmacs
+            )
+            SELECT
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text, arg_hmacs
+            FROM tool_calls_v5
+            """
+        )
+        conn.execute("DROP TABLE tool_calls_v5")
+        conn.execute("CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id)")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX idx_tool_calls_unassigned_id
+            ON tool_calls(tool_use_id) WHERE run_id IS NULL
+            """
+        )
+        conn.execute("PRAGMA user_version = 6")
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -280,6 +351,14 @@ class TraceStore:
                     migrate_v3_to_v4(self._conn)
                     version = 4
 
+                if version == 4:
+                    migrate_v4_to_v5(self._conn)
+                    version = 5
+
+                if version == 5:
+                    migrate_v5_to_v6(self._conn)
+                    version = 6
+
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Database schema version {version} is newer than this code "
@@ -306,9 +385,9 @@ class TraceStore:
                         id, run_id, started_at, model, stream, status, outcome,
                         ttft_ms, total_ms, input_tokens, cache_read_tokens,
                         cache_write_tokens, output_tokens, stop_reason,
-                        tool_calls, error
+                        tool_calls, error, injected
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     record.id,
@@ -327,6 +406,7 @@ class TraceStore:
                     record.stop_reason,
                     json.dumps(record.tool_calls, ensure_ascii=False),
                     record.error,
+                    record.injected,
                 ),
             )
 
@@ -337,7 +417,7 @@ class TraceStore:
                 SELECT id, run_id, started_at, model, stream, status, outcome,
                        ttft_ms, total_ms, input_tokens, cache_read_tokens,
                        cache_write_tokens, output_tokens, stop_reason,
-                       tool_calls, error
+                       tool_calls, error, injected
                 FROM calls
                 WHERE run_id IS ?
                 ORDER BY started_at, rowid
@@ -363,6 +443,7 @@ class TraceStore:
                 stop_reason=row["stop_reason"],
                 tool_calls=json.loads(row["tool_calls"]),
                 error=row["error"],
+                injected=row["injected"],
             )
             for row in rows
         ]
@@ -420,7 +501,7 @@ class TraceStore:
     ) -> None:
         with self._lock, self._conn:
             for use in uses:
-                valid_args = use.args if use.args_ok else None
+                valid_args = use.args if use.complete and use.args_ok else None
                 args_hash, args_key_id, args_text, arg_hmacs = self._argument_fields(
                     valid_args
                 )
@@ -440,7 +521,11 @@ class TraceStore:
                         use.name,
                         args_hash,
                         args_key_id,
-                        "pending" if use.args_ok else "invalid_args",
+                        (
+                            "cut_off"
+                            if not use.complete
+                            else "pending" if use.args_ok else "invalid_args"
+                        ),
                         args_text,
                         arg_hmacs,
                     ),
