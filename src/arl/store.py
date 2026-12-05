@@ -65,7 +65,7 @@ from arl.proxy.tools import (
     truncate,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -175,6 +175,65 @@ def migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
     try:
         conn.execute("ALTER TABLE calls ADD COLUMN injected TEXT")
         conn.execute("PRAGMA user_version = 5")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_calls RENAME TO tool_calls_v5")
+        conn.execute("DROP INDEX idx_tool_calls_run_id")
+        conn.execute("DROP INDEX idx_tool_calls_unassigned_id")
+        conn.execute(
+            """
+            CREATE TABLE tool_calls (
+                tool_use_id TEXT NOT NULL,
+                call_id TEXT REFERENCES calls(id),
+                run_id TEXT REFERENCES runs(run_id),
+                name TEXT,
+                args_hmac TEXT,
+                key_id TEXT,
+                status TEXT NOT NULL CHECK (
+                    status IN (
+                        'pending', 'ok', 'error', 'invalid_args', 'not_returned',
+                        'cut_off'
+                    )
+                ),
+                seen_in TEXT NOT NULL CHECK (
+                    seen_in IN ('response', 'history', 'result_only')
+                ),
+                result_bytes INTEGER,
+                args_text TEXT,
+                result_text TEXT,
+                arg_hmacs TEXT,
+                PRIMARY KEY (run_id, tool_use_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tool_calls (
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text, arg_hmacs
+            )
+            SELECT
+                tool_use_id, call_id, run_id, name, args_hmac, key_id,
+                status, seen_in, result_bytes, args_text, result_text, arg_hmacs
+            FROM tool_calls_v5
+            """
+        )
+        conn.execute("DROP TABLE tool_calls_v5")
+        conn.execute("CREATE INDEX idx_tool_calls_run_id ON tool_calls(run_id)")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX idx_tool_calls_unassigned_id
+            ON tool_calls(tool_use_id) WHERE run_id IS NULL
+            """
+        )
+        conn.execute("PRAGMA user_version = 6")
         conn.commit()
     except BaseException:
         conn.rollback()
@@ -295,6 +354,10 @@ class TraceStore:
                 if version == 4:
                     migrate_v4_to_v5(self._conn)
                     version = 5
+
+                if version == 5:
+                    migrate_v5_to_v6(self._conn)
+                    version = 6
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -438,7 +501,7 @@ class TraceStore:
     ) -> None:
         with self._lock, self._conn:
             for use in uses:
-                valid_args = use.args if use.args_ok else None
+                valid_args = use.args if use.complete and use.args_ok else None
                 args_hash, args_key_id, args_text, arg_hmacs = self._argument_fields(
                     valid_args
                 )
@@ -458,7 +521,11 @@ class TraceStore:
                         use.name,
                         args_hash,
                         args_key_id,
-                        "pending" if use.args_ok else "invalid_args",
+                        (
+                            "cut_off"
+                            if not use.complete
+                            else "pending" if use.args_ok else "invalid_args"
+                        ),
                         args_text,
                         arg_hmacs,
                     ),

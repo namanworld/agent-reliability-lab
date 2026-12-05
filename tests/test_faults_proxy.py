@@ -251,5 +251,5 @@ def test_v4_file_is_migrated_to_v5(tmp_path):
     TraceStore(path).close()
     conn = sqlite3.connect(path)
     cols = [row[1] for row in conn.execute("PRAGMA table_info(calls)")]
-    assert "injected" in cols and conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+    assert "injected" in cols and conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     conn.close()
