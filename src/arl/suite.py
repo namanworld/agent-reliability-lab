@@ -390,6 +390,13 @@ def load_suite(text: str) -> Suite:
             no_unfinished_tools=no_unfinished,
         )
         faults = parse_faults(case_data["faults"], f"{where}.faults") if "faults" in case_data else ()
+        if expect.max_model_calls is not None and faults:
+            last_faulted_call = max(fault.on_call + fault.times - 1 for fault in faults)
+            if expect.max_model_calls <= last_faulted_call:
+                raise SuiteError(
+                    f"{where}.expect.max_model_calls: must allow a call after the last "
+                    f"injected fault (call {last_faulted_call})"
+                )
         cases.append(Case(case_id, question, repeats, expect, faults))
 
     return Suite(agent, tuple(cases))

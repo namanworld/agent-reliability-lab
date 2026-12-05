@@ -48,6 +48,7 @@ import uvicorn
 
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
 from arl.ids import new_ulid
+from arl.proxy.faults import FaultRegistry
 from arl.proxy.inflight import InflightTracker
 from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
@@ -128,8 +129,46 @@ async def run_repeat(
     idle_timeout_s: float = 10.0,
     grace_s: float = 5.0,
     run_id: str | None = None,
+    faults: FaultRegistry | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
+    try:
+        if case.faults and faults is not None:
+            faults.set(run_id, case.faults)
+        return await _run_repeat(
+            case,
+            agent,
+            repeat=repeat,
+            proxy_url=proxy_url,
+            store=store,
+            inflight=inflight,
+            hmac_key=hmac_key,
+            base_env=base_env,
+            idle_timeout_s=idle_timeout_s,
+            grace_s=grace_s,
+            run_id=run_id,
+            faults=faults,
+        )
+    finally:
+        if faults is not None:
+            faults.clear(run_id)
+
+
+async def _run_repeat(
+    case: Case,
+    agent: AgentSpec,
+    *,
+    repeat: int,
+    proxy_url: str,
+    store: TraceStore,
+    inflight: InflightTracker,
+    hmac_key: bytes | None,
+    base_env: dict[str, str] | None,
+    idle_timeout_s: float,
+    grace_s: float,
+    run_id: str,
+    faults: FaultRegistry | None,
+) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
     env = agent_env(agent, base_env, base_url)
     argv = build_command(agent, case.question, base_url=base_url)
@@ -154,75 +193,93 @@ async def run_repeat(
             error=error,
         )
 
+    run_closed = False
+
     def close_quietly() -> None:
+        nonlocal run_closed
+        if run_closed:
+            return
         inflight.close(run_id)
+        run_closed = True
         try:
             store.close_run(run_id, now_iso())
         except Exception:
             logger.exception("Could not close run %s during cleanup", run_id)
 
     try:
-        proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
-    except (FileNotFoundError, PermissionError) as exc:
-        close_quietly()
-        return result("harness_error", error=f"cannot start agent: {exc}")
+        if case.faults and faults is None:
+            close_quietly()
+            return result(
+                "harness_error",
+                error="case has faults but no fault registry was provided",
+            )
 
-    if not await inflight.wait_idle(run_id, idle_timeout_s):
-        close_quietly()
-        return result(
-            "harness_error",
-            proc=proc,
-            error=f"proxy still writing after {idle_timeout_s} s",
-        )
+        try:
+            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
+        except (FileNotFoundError, PermissionError) as exc:
+            close_quietly()
+            return result("harness_error", error=f"cannot start agent: {exc}")
 
-    # No await between wait_idle() succeeding and closing the run.
-    inflight.close(run_id)
-
-    try:
-        store.close_run(run_id, now_iso())
-        calls = store.calls_for_run(run_id)
-        if calls and all(call.outcome == "upstream_error" for call in calls):
+        if not await inflight.wait_idle(run_id, idle_timeout_s):
+            close_quietly()
             return result(
                 "harness_error",
                 proc=proc,
-                error="all model calls failed upstream; no request reached the model",
+                error=f"proxy still writing after {idle_timeout_s} s",
             )
-        if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
+
+        # No await between wait_idle() succeeding and closing the run.
+        inflight.close(run_id)
+        run_closed = True
+
+        try:
+            store.close_run(run_id, now_iso())
+            calls = store.calls_for_run(run_id)
+            if calls and all(call.outcome == "upstream_error" for call in calls):
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error="all model calls failed upstream; no request reached the model",
+                )
+            if proc.outcome == "crashed" and proc.exit_code in (126, 127) and not calls:
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error=f"agent command could not run (exit code {proc.exit_code})",
+                )
+
+            if proc.outcome == "exited" and not calls:
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error="agent exited successfully without making any model calls through the proxy",
+                )
+
+            evidence = RunEvidence(
+                answer=proc.stdout,
+                calls=calls,
+                tool_calls=store.tool_calls_for_run(run_id),
+                wall_ms=proc.wall_ms,
+            )
+            checks = tuple(run_checks(case.expect, evidence, hmac_key))
+        except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
             return result(
                 "harness_error",
                 proc=proc,
-                error=f"agent command could not run (exit code {proc.exit_code})",
+                error=f"{type(exc).__name__}: {exc}",
             )
 
-        if proc.outcome == "exited" and not calls:
-            return result(
-                "harness_error",
-                proc=proc,
-                error="agent exited successfully without making any model calls through the proxy",
-            )
+        if proc.outcome == "timeout":
+            status: RepeatStatus = "timeout"
+        elif proc.outcome == "crashed":
+            status = "crashed"
+        else:
+            status = "passed" if passed(list(checks)) else "failed"
 
-        evidence = RunEvidence(
-            answer=proc.stdout,
-            calls=calls,
-            tool_calls=store.tool_calls_for_run(run_id),
-            wall_ms=proc.wall_ms,
-        )
-        checks = tuple(run_checks(case.expect, evidence, hmac_key))
-    except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
-        return result(
-            "harness_error",
-            proc=proc,
-            error=f"{type(exc).__name__}: {exc}",
-        )
-
-    if proc.outcome == "timeout":
-        status: RepeatStatus = "timeout"
-    elif proc.outcome == "crashed":
-        status = "crashed"
-    else:
-        status = "passed" if passed(list(checks)) else "failed"
-
-    return result(status, checks=checks, proc=proc)
+        return result(status, checks=checks, proc=proc)
+    finally:
+        if not run_closed:
+            close_quietly()
 
 
 async def run_setup(

@@ -183,6 +183,7 @@ async def run_suite(
                     inflight=app.state.inflight,
                     hmac_key=hmac_key,
                     base_env=base_env,
+                    faults=app.state.faults,
                 )
                 case_results.append(result)
                 all_results.append(result)
