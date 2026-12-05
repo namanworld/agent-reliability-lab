@@ -19,7 +19,7 @@ DEFINITIONS (same as Phase 1, so numbers stay comparable)
                  uncached part)
   output_tokens  from the final message_delta's usage
   tool_calls     names of tool_use blocks, in order
-  outcome        completed, incomplete, client_disconnected, or upstream_error
+  outcome        completed, incomplete, client_disconnected, upstream_error, or injected
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from arl.proxy.tools import (
     tool_uses_from_message,
 )
 
-CallOutcome = Literal["completed", "incomplete", "client_disconnected", "upstream_error"]
+CallOutcome = Literal["completed", "incomplete", "client_disconnected", "upstream_error", "injected"]
 
 
 def _read_usage(usage: object) -> tuple[int, int, int, int | None]:
@@ -81,7 +81,7 @@ class CallRecord:
     tool_calls: list[str] = field(default_factory=list)
     error: str | None = None  # upstream error type or proxy exception class name
     run_id: str | None = None
-
+    injected: str | None = None  # Description of a fault ARL injected, if any
 
 class CallRecorder:
     """Collects facts about one call as its events pass through, then builds a CallRecord."""
@@ -106,6 +106,7 @@ class CallRecorder:
         self.tool_results = new_tool_results(request_body)
         self.error: str | None = None
         self.outcome: CallOutcome = "incomplete" if stream else "completed"
+        self.injected: str | None = None
         self._json_uses: list[ToolUse] = []
 
     def on_event(self, event: SSEEvent, elapsed_ms: float) -> None:
@@ -225,6 +226,7 @@ class CallRecorder:
             tool_calls=list(self.tool_calls),
             error=self.error or error,
             run_id=self.run_id,
+            injected=self.injected,
         )
 
 

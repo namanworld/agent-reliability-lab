@@ -51,6 +51,7 @@ import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import cast
 from urllib.parse import quote
 
 import anyio
@@ -59,10 +60,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from arl.ids import is_ulid
+from arl.proxy.faults import FaultRegistry, describe, status_fault_response
 from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
 from arl.store import TraceStore
+from arl.suite import ERROR_TYPES
 
 # Headers that describe a single network hop, never forwarded (RFC 9110, section 7.6.1).
 HOP_BY_HOP = {
@@ -131,7 +134,9 @@ def create_app(
     app = FastAPI(title="ARL LLM proxy", lifespan=lifespan)
     app.state.records: list[CallRecord] = []
     app.state.inflight = InflightTracker()
+    app.state.faults = FaultRegistry()
     inflight = app.state.inflight
+    faults = app.state.faults
 
     def keep(
         recorder: CallRecorder,
@@ -255,6 +260,30 @@ def create_app(
         recorder = CallRecorder(parsed, stream=stream, run_id=run_id)
         if run_id is not None:
             inflight.start(run_id)
+        fault = faults.next_fault(run_id)
+        if fault is not None and fault.kind == "status":
+            response = status_fault_response(fault)
+            recorder.outcome = "injected"
+            recorder.injected = describe(fault)
+            keep(
+                recorder,
+                status=response.status_code,
+                total_ms=(time.perf_counter() - t0) * 1000,
+                error=ERROR_TYPES[response.status_code],
+            )
+            return response
+        if fault is not None and fault.kind == "delay":
+            recorder.injected = describe(fault)
+            try:
+                await asyncio.sleep(cast(float, fault.seconds))
+            except asyncio.CancelledError:
+                recorder.outcome = "client_disconnected"
+                keep(
+                    recorder,
+                    status=499,
+                    total_ms=(time.perf_counter() - t0) * 1000,
+                )
+                raise
         try:
             upstream_url = httpx.URL("/v1/messages").copy_with(
                 query=request.scope.get("query_string", b"")
