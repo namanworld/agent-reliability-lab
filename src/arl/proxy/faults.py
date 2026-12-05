@@ -26,6 +26,7 @@ upstream ("every call upstream_error -> harness_error") for a fault ARL injected
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
 from fastapi.responses import JSONResponse
@@ -84,3 +85,63 @@ def status_fault_response(fault: Fault) -> JSONResponse:
         status_code=status,
         headers=headers,
     )
+
+
+
+
+class EventSplitter:
+    """Cut a byte stream into whole SSE events, byte for byte. YOUR TASK.
+
+    feed(chunk) returns the events completed so far, each WITH its terminating blank line
+    (b"\n\n", or b"\r\n\r\n": split at whichever comes first), and keeps the rest for later.
+    The bytes must be unchanged: joined together, the events must equal what came in.
+    flush() returns whatever is left (an unfinished event, or b"") and empties the buffer.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = b""
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        self._buffer += chunk
+        events = []
+
+        while True:
+            lf = self._buffer.find(b"\n\n")
+            crlf = self._buffer.find(b"\r\n\r\n")
+
+            if lf == -1 and crlf == -1:
+                break
+
+            if crlf != -1 and (lf == -1 or crlf < lf):
+                end = crlf + 4
+            else:
+                end = lf + 2
+
+            events.append(self._buffer[:end])
+            self._buffer = self._buffer[end:]
+
+        return events
+
+
+    def flush(self) -> bytes:
+        remaining = self._buffer
+        self._buffer = b""
+        return remaining
+
+
+class InjectedCut(Exception):
+    """Raised inside the relay to drop the connection mid-stream (cut_stream)."""
+
+
+STREAM_ERROR_TYPE = "overloaded_error"  # what the real API sends mid-stream when it's overloaded
+
+
+def error_event(fault: Fault) -> bytes:
+    payload = {
+        "type": "error",
+        "error": {
+            "type": STREAM_ERROR_TYPE,
+            "message": f"ARL injected {describe(fault)}",
+        },
+    }
+    return f"event: error\ndata: {json.dumps(payload)}\n\n".encode()

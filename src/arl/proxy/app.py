@@ -33,7 +33,7 @@ KEY CONCEPTS (each one has a test)
    recorded with the upstream error type. If upstream is unreachable, return 502 and
    record the exception class. An SSE error after 200 headers keeps status 200.
 5. Outcomes. Records distinguish completed calls, incomplete streams, client disconnects,
-   and upstream errors; status always reflects the HTTP code the client received.
+   upstream errors, and injected faults; status always reflects the HTTP code the client received.
 6. Persistence. Calls are kept in memory, optionally appended to JSONL, and optionally
    stored in SQLite when `db_path` is provided.
 7. Security. The API key passes through to upstream but is never stored: CallRecord has
@@ -60,7 +60,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from arl.ids import is_ulid
-from arl.proxy.faults import FaultRegistry, describe, status_fault_response
+from arl.proxy.faults import (
+    STREAM_ERROR_TYPE,
+    EventSplitter,
+    FaultRegistry,
+    InjectedCut,
+    describe,
+    error_event,
+    status_fault_response,
+)
 from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
@@ -405,8 +413,98 @@ def create_app(
                         error=relay_error,
                     )
 
+        async def relay_with_stream_fault(stream_fault):
+            splitter = EventSplitter()
+            relay_error: str | None = None
+            observation_enabled = True
+            events_sent = 0
+            after_events = cast(int, stream_fault.after_events)
+
+            def observe(data: bytes, elapsed_ms: float) -> None:
+                nonlocal observation_enabled
+                if not observation_enabled:
+                    return
+                try:
+                    for event in parser.feed(data):
+                        recorder.on_event(event, elapsed_ms)
+                except Exception:
+                    observation_enabled = False
+                    logger.exception(
+                        "SSE observation failed; continuing response relay"
+                    )
+
+            def prepare_injection() -> None:
+                recorder.injected = describe(stream_fault)
+                recorder.outcome = "injected"
+                if stream_fault.kind == "stream_error":
+                    recorder.error = STREAM_ERROR_TYPE
+
+            try:
+                if after_events == 0:
+                    prepare_injection()
+                    if stream_fault.kind == "cut_stream":
+                        raise InjectedCut
+                    yield error_event(stream_fault)
+                    return
+
+                async for chunk in response.aiter_bytes():
+                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    for event_bytes in splitter.feed(chunk):
+                        yield event_bytes
+                        observe(event_bytes, elapsed_ms)
+                        events_sent += 1
+
+                        if events_sent == after_events:
+                            prepare_injection()
+                            if stream_fault.kind == "cut_stream":
+                                raise InjectedCut
+                            yield error_event(stream_fault)
+                            return
+
+                tail = splitter.flush()
+                if tail:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000
+                    yield tail
+                    observe(tail, elapsed_ms)
+
+                if observation_enabled:
+                    try:
+                        elapsed_ms = (time.perf_counter() - t0) * 1000
+                        for event in parser.flush():
+                            recorder.on_event(event, elapsed_ms)
+                    except Exception:
+                        logger.exception("Final SSE observation failed")
+            except httpx.HTTPError as exc:
+                relay_error = type(exc).__name__
+                recorder.outcome = "upstream_error"
+                raise
+            except (asyncio.CancelledError, GeneratorExit):
+                if recorder.outcome == "incomplete":
+                    recorder.outcome = "client_disconnected"
+                raise
+            finally:
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await response.aclose()
+                finally:
+                    keep(
+                        recorder,
+                        status=response.status_code,
+                        total_ms=(time.perf_counter() - t0) * 1000,
+                        error=relay_error,
+                    )
+
+        if (
+            fault is not None
+            and fault.kind in ("stream_error", "cut_stream")
+            and response.status_code == 200
+        ):
+            relay_body = relay_with_stream_fault(fault)
+        else:
+            relay_body = relay()
+
         return _ClosingStreamingResponse(
-            relay(),
+            relay_body,
             status_code=response.status_code,
             headers=forward_response_headers(response.headers),
         )
