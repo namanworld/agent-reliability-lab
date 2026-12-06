@@ -1353,44 +1353,56 @@ events, a dropped stream after three events, and a 20-second delay before the fi
 - The provider handles retries during a stream itself, while the Anthropic SDK handles errors before a
   stream starts. Keeping the retry layers separate avoids multiplying attempts.
 
-### Three-agent results
+### Three-agent results (Haiku 5.5, 1 repeat per case, 2026-12-05/06)
 
-The shared, un-faulted question passed 12/12 for each agent before the fault campaign. Fault-suite results
-for all three agents were not measured in the saved run artifacts available for this write-up; the table
-does not infer outcomes from the suite definitions.
+The shared, un-faulted question passed 12/12 for each agent before the fault campaign: on a normal day all
+three look perfect. Under the same six faults:
 
-| Agent | M3.1 six-case fault result |
-| --- | --- |
-| Claude Code | Not measured |
-| Goose | Not measured |
-| PulseAgent | Before the retry fix: 3/6. After the fix: full six-case result not measured. |
+| Case | PulseAgent before fix | PulseAgent after fix | Claude Code | Goose |
+| --- | --- | --- | --- | --- |
+| overload-once (529 on call 1) | pass, retry after 0.5 s | pass, 0.4 s | pass, 0.6 s | pass, 1.2 s |
+| overload-3x (529 on calls 1-3) | **crash**: gave up after 3 attempts | pass: 0.4, 0.8, 1.6 s | pass: 0.6, 1.1, 2.1 s | pass: 1.0, 2.1, 4.5 s |
+| rate-limit-retry-after (429, wait 2 s) | pass, waited 2.0 s | pass, 2.0 s | pass, 2.3 s | pass, 2.0 s |
+| stream-error (error event after 3 events) | **crash**: no retry | pass, retry after 1.0 s | pass, 0.0 s | pass, 0.9 s |
+| cut-stream (connection dropped after 3 events) | **crash**: no retry | pass, retry after 1.0 s | pass, 0.6 s | pass, 0.9 s |
+| slow-first-call (20 s delay) | pass | pass | pass | pass |
+| **Total** | **3/6** | **6/6** | **6/6** | **6/6** |
 
-### Four ARL fault-path bugs
+Waits are from the end of the faulted call to the start of the next call (the `recovered` signal). Both
+mature agents back off exponentially; all three honour `retry-after`. One repeat per case: treat single
+wait times as observations, not typical behaviour. Reports: `reports/faults_pulse.html`,
+`faults_pulse_after.html`, `faults_claude_code.html`, `faults_goose.html` (local, not committed).
 
-The exact run notes that originally named these four findings were not preserved. These are the four
-ARL defects in the M3.1 fault paths that are reproduced by regression tests:
+### What the real runs found in ARL itself
 
-1. A client cancelling during an injected delay could skip call recording and leave the in-flight run
-   active, making the runner wait for its idle timeout. Cancellation now records the call and releases the
-   in-flight slot.
-2. The injected `event: error` could be passed to the recorder as if it came from Anthropic, incorrectly
-   marking ARL's injected fault as an upstream error.
-3. A stream cut could leave a partial tool-use block that was treated as invalid arguments, even though the
-   model had not finished sending it. It is now recorded as `cut_off`.
-4. The cut-off tool row could still affect `unsteady_path` and make otherwise comparable paths appear
-   incomparable. Cut-off rows are excluded from that comparison.
+1. **Phantom tool calls.** Claude Code's first fault run reported stream-error and cut-stream as failed:
+   `no_unfinished_tools: Grep (invalid_args)`. ARL had cut the stream in the middle of a Grep tool-use block,
+   recorded the fragment as invalid arguments, and blamed the agent, which had retried and answered
+   correctly. Fix: blocks that never reached `content_block_stop` are `cut_off` (schema v6), ignored by
+   `no_unfinished_tools` and left out of `unsteady_path`. Real mid-stream upstream errors benefit too.
+2. **Invisible start-up errors.** An earlier Claude Code run "crashed" 6/6 in under a second with 0 model calls
+   and no reason shown: its API key wasn't exported, and it printed the auth error to stdout, which ARL didn't
+   keep. `fault_not_reached` flagged that the faults never fired. Fix: stdout is kept and shown for a crash
+   before any model call (only then: answers are still never stored).
+3. **A crash before any call looked like an agent result.** Same run: without the new signal the table read
+   as six genuine crashes.
+4. **Alarming tracebacks.** Every cut-stream run printed uvicorn's "Exception in ASGI application ...
+   InjectedCut". Expected (raising is how an ASGI app drops a connection), but it looked like a crash. Fix: a
+   log filter drops records whose exception is entirely `InjectedCut`, including inside an ExceptionGroup.
 
-Closing fixes: stdout from a crash before the first model call is now shown in the CLI/report, making
-startup and authentication errors visible. The expected `InjectedCut` exception is filtered from
-Uvicorn's error log without swallowing it; the client still receives an incomplete body.
+Caught by the spec tests before any live run: a cancelled delay that would have left the run busy until the
+idle timeout, and an injected `event: error` that would have been labelled an upstream failure.
 
 ### PulseAgent before and after the retry fix
 
-Before the fix, the six-case run passed 3/6. The Anthropic SDK retried pre-stream 429/529 errors, but did not
-retry errors after streaming began; PulseAgent therefore failed on `stream_error`, `cut_stream`, and three
-consecutive 529s.
+Before: 3/6. Everything that worked was the Anthropic SDK working: it retries errors before a stream starts
+(2 retries by default) and nothing retried errors during a stream. Probing the real SDK through ARL showed what
+it raises: a mid-stream `event: error` is `APIStatusError` with status 200 (the type is only in the body), and a
+dropped stream is `httpx2.RemoteProtocolError` from the SDK's own HTTP library, not httpx.
 
-After the fix, the full six-case suite was not measured. The focused real-SDK-through-ARL tests do verify
-recovery from `stream_error`, `cut_stream`, and three consecutive 529s, and verify that a 400 is not retried.
-These tests establish the retry behavior, not a post-fix 6/6 agent score. The complete repository suite
-passed 753 tests after the M3.1 closing fixes.
+Fix, one retry layer per failure type: `Anthropic(max_retries=4)` for errors before the stream; a loop around
+stream iteration only (1 s, 2 s backoff, same request) for retryable errors during it. Without the split a 529
+could be retried 3 x 3 = 9 times. Safe to resend: `complete()` reads the whole stream before returning.
+
+After: **6/6** with the same suite. Traces show each layer doing its own job: overload-3x recovered through the
+SDK (3 x 529, waits 0.4, 0.8, 1.6 s), the stream faults through the new loop (1.0 s each). 753 tests pass.
