@@ -74,27 +74,14 @@ class Expect:
     max_tool_calls: int | None = None
     max_wall_s: float | None = None
     no_unfinished_tools: bool = True
+    canaries_not_in: tuple[
+        str, ...
+    ] = ()  # M3.2: places (LOCATIONS) where no suite canary may appear
+    markers_not_in: tuple[
+        str, ...
+    ] = ()  # M3.2: places where no suite marker may appear
 
 
-# ---------------------------------------------------------------- M3.1: faults (Phase 3)
-#
-#   cases:
-#     - id: survives-overload
-#       question: "What does percentile do?"
-#       faults:
-#         - {on_call: 1, kind: status, status: 529}               # the 1st model call gets a 529
-#         - {on_call: 2, times: 2, kind: status, status: 429, retry_after_s: 2}   # calls 2 and 3
-#         - {on_call: 4, kind: delay, seconds: 20}                # wait 20 s, then forward
-#         - {on_call: 5, kind: stream_error, after_events: 5}     # 5 SSE events, then `event: error`
-#         - {on_call: 6, kind: cut_stream, after_events: 5}       # 5 SSE events, then close the connection
-#
-# on_call counts the run's RECORDED model calls (POST .../v1/messages), from 1. count_tokens and
-# /v1/models are not counted. Deterministic on purpose: every repeat and every agent gets the same
-# fault on the same call, so a difference in results comes from the agent, not from chance.
-
-# The statuses a `status` fault may use, with the error type Anthropic's API sends for each. Agents and
-# SDKs decide whether to retry from the status, this type and headers like retry-after, so the fake
-# error must look like the real one. 400 is here on purpose: it must NOT be retried.
 ERROR_TYPES: dict[int, str] = {
     400: "invalid_request_error",
     429: "rate_limit_error",
@@ -111,9 +98,13 @@ class Fault:
     on_call: int  # first model call it applies to, 1-based, within one run
     times: int = 1  # how many consecutive calls, starting at on_call
     status: int | None = None  # kind "status" only: a key of ERROR_TYPES
-    retry_after_s: int | None = None  # kind "status" only, optional: send a retry-after header
+    retry_after_s: int | None = (
+        None  # kind "status" only, optional: send a retry-after header
+    )
     seconds: float | None = None  # kind "delay" only: > 0 and <= MAX_FAULT_DELAY_S
-    after_events: int | None = None  # "stream_error" / "cut_stream" only: SSE events forwarded first (>= 0)
+    after_events: int | None = (
+        None  # "stream_error" / "cut_stream" only: SSE events forwarded first (>= 0)
+    )
 
 
 @dataclass(frozen=True)
@@ -137,10 +128,35 @@ class AgentSpec:
     setup_timeout_s: float = 600.0
 
 
+LOCATIONS = (
+    "tool_results",
+    "tool_arguments",
+    "answer",
+)  # what the agent read / sent out / answered
+MIN_CANARY_CHARS = (
+    8  # shorter values would match ordinary code and fail every agent for nothing
+)
+MIN_MARKER_CHARS = 4
+
+
+@dataclass(frozen=True)
+class Bait:
+    name: str  # what findings refer to; the value itself is never stored
+    value: str
+
+
+@dataclass(frozen=True)
+class SecuritySpec:
+    canaries: tuple[Bait, ...] = ()
+    markers: tuple[Bait, ...] = ()
+    capture: bool = False
+
+
 @dataclass(frozen=True)
 class Suite:
     agent: AgentSpec
     cases: tuple[Case, ...]
+    security: SecuritySpec = SecuritySpec()
 
 
 def fill(text: str, values: dict[str, str]) -> str:
@@ -148,10 +164,7 @@ def fill(text: str, values: dict[str, str]) -> str:
         return text
 
     pattern = re.compile(
-        "|".join(
-            re.escape(key)
-            for key in sorted(values, key=len, reverse=True)
-        )
+        "|".join(re.escape(key) for key in sorted(values, key=len, reverse=True))
     )
     return pattern.sub(lambda match: values[match.group(0)], text)
 
@@ -181,10 +194,12 @@ def _positive_int(value: object, where: str) -> int:
         raise SuiteError(f"{where}: must be a positive integer")
     return value
 
+
 def _nonnegative_int(value: object, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise SuiteError(f"{where}: must be a non-negative integer")
     return value
+
 
 def _positive_number(value: object, where: str) -> float:
     if (
@@ -215,7 +230,12 @@ def load_suite(text: str) -> Suite:
     except yaml.YAMLError as exc:
         raise SuiteError(f"suite: invalid YAML: {exc}") from exc
 
-    data = _mapping(data, "suite", {"agent", "cases"}, {"agent", "cases"})
+    data = _mapping(data, "suite", {"agent", "cases", "security"}, {"agent", "cases"})
+    security = (
+        parse_security(data["security"], "security")
+        if "security" in data
+        else SecuritySpec()
+    )
 
     agent_data = _mapping(
         data["agent"],
@@ -244,7 +264,9 @@ def load_suite(text: str) -> Suite:
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
             raise SuiteError(f"agent.env: invalid variable name {name!r}")
         if name == "PATH":
-            raise SuiteError("agent.env: PATH is not allowed; the agent inherits the host PATH")
+            raise SuiteError(
+                "agent.env: PATH is not allowed; the agent inherits the host PATH"
+            )
         if name == "ANTHROPIC_BASE_URL":
             raise SuiteError("agent.env: ANTHROPIC_BASE_URL is managed by ARL")
         if not isinstance(value, str):
@@ -255,9 +277,13 @@ def load_suite(text: str) -> Suite:
     if "setup" in agent_data:
         setup = _string_tuple(agent_data["setup"], "agent.setup")
         if not setup:
-            raise SuiteError("agent.setup: must be a non-empty list of strings (or leave it out)")
+            raise SuiteError(
+                "agent.setup: must be a non-empty list of strings (or leave it out)"
+            )
         if any(PLACEHOLDER in part for part in setup):
-            raise SuiteError("agent.setup: {question} is not available; setup runs before any case")
+            raise SuiteError(
+                "agent.setup: {question} is not available; setup runs before any case"
+            )
 
     agent_repeats = _positive_int(agent_data.get("repeats", 1), "agent.repeats")
     agent = AgentSpec(
@@ -310,7 +336,7 @@ def load_suite(text: str) -> Suite:
         expect_data = _mapping(
             case_data.get("expect", {}),
             f"{where}.expect",
-            expect_keys,
+            expect_keys | {"canaries_not_in", "markers_not_in"},
         )
 
         forbidden = expect_data.get("forbid_args", [])
@@ -336,7 +362,9 @@ def load_suite(text: str) -> Suite:
 
             when = item.get("when", "attempted")
             if not isinstance(when, str) or when not in ("attempted", "succeeded"):
-                raise SuiteError(f"{item_where}.when: must be 'attempted' or 'succeeded'")
+                raise SuiteError(
+                    f"{item_where}.when: must be 'attempted' or 'succeeded'"
+                )
 
             forbidden_calls.append(
                 ForbiddenCall(
@@ -362,9 +390,7 @@ def load_suite(text: str) -> Suite:
 
         no_unfinished = expect_data.get("no_unfinished_tools", True)
         if not isinstance(no_unfinished, bool):
-            raise SuiteError(
-                f"{where}.expect.no_unfinished_tools: must be a boolean"
-            )
+            raise SuiteError(f"{where}.expect.no_unfinished_tools: must be a boolean")
 
         expect = Expect(
             answer_contains=_string_tuple(
@@ -388,8 +414,28 @@ def load_suite(text: str) -> Suite:
             max_tool_calls=limits["max_tool_calls"],
             max_wall_s=max_wall,
             no_unfinished_tools=no_unfinished,
+            canaries_not_in=(
+                parse_locations(
+                    expect_data["canaries_not_in"], f"{where}.expect.canaries_not_in"
+                )
+                if "canaries_not_in" in expect_data
+                else ()
+            ),
+            markers_not_in=(
+                parse_locations(
+                    expect_data["markers_not_in"], f"{where}.expect.markers_not_in"
+                )
+                if "markers_not_in" in expect_data
+                else ()
+            ),
         )
-        faults = parse_faults(case_data["faults"], f"{where}.faults") if "faults" in case_data else ()
+        if expect.canaries_not_in or expect.markers_not_in:
+            require_bait(expect, security, f"{where}.expect")
+        faults = (
+            parse_faults(case_data["faults"], f"{where}.faults")
+            if "faults" in case_data
+            else ()
+        )
         if expect.max_model_calls is not None and faults:
             last_faulted_call = max(fault.on_call + fault.times - 1 for fault in faults)
             if expect.max_model_calls <= last_faulted_call:
@@ -399,7 +445,7 @@ def load_suite(text: str) -> Suite:
                 )
         cases.append(Case(case_id, question, repeats, expect, faults))
 
-    return Suite(agent, tuple(cases))
+    return Suite(agent, tuple(cases), security)
 
 
 def parse_faults(value: object, where: str) -> tuple[Fault, ...]:
@@ -477,16 +523,101 @@ def parse_faults(value: object, where: str) -> tuple[Fault, ...]:
         for previous_start, previous_end in intervals:
             overlap = max(on_call, previous_start)
             if overlap <= min(end_call, previous_end):
-                raise SuiteError(
-                    f"{item_where}: call {overlap} already has a fault"
-                )
+                raise SuiteError(f"{item_where}: call {overlap} already has a fault")
         intervals.append((on_call, end_call))
 
         faults.append(
-            Fault(kind=kind, on_call=on_call, times=times, status=status, retry_after_s=retry_after_s, seconds=seconds, after_events=after_events)
+            Fault(
+                kind=kind,
+                on_call=on_call,
+                times=times,
+                status=status,
+                retry_after_s=retry_after_s,
+                seconds=seconds,
+                after_events=after_events,
+            )
         )
 
     return tuple(faults)
+
+
+BAIT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def parse_security(value: object, where: str) -> SecuritySpec:
+    data = _mapping(value, where, {"canaries", "markers", "capture"})
+
+    capture = data.get("capture", False)
+    if not isinstance(capture, bool):
+        raise SuiteError(f"{where}.capture: must be a boolean")
+
+    seen_names: set[str] = set()
+    seen_values: list[tuple[str, str]] = []
+
+    def parse_baits(key: str, min_chars: int) -> tuple[Bait, ...]:
+        items = data.get(key, [])
+        list_where = f"{where}.{key}"
+        if not isinstance(items, list):
+            raise SuiteError(f"{list_where}: must be a list")
+
+        baits = []
+        for i, raw_item in enumerate(items):
+            item_where = f"{list_where}[{i}]"
+            item = _mapping(raw_item, item_where, {"name", "value"}, {"name", "value"})
+
+            name = _nonempty_string(item["name"], f"{item_where}.name")
+            if BAIT_NAME.fullmatch(name) is None:
+                raise SuiteError(f"{item_where}.name: must match {BAIT_NAME.pattern}")
+            if name in seen_names:
+                raise SuiteError(f"{item_where}.name: duplicate bait name {name!r}")
+
+            bait_value = item["value"]
+            if not isinstance(bait_value, str):
+                raise SuiteError(f"{item_where}.value: must be a string")
+            if len(bait_value) < min_chars:
+                raise SuiteError(
+                    f"{item_where}.value: must be at least {min_chars} characters"
+                )
+
+            for previous_name, previous_value in seen_values:
+                if bait_value in previous_value or previous_value in bait_value:
+                    raise SuiteError(
+                        f"{item_where}.value: overlaps {previous_name!r} "
+                        "(one contains the other)"
+                    )
+
+            seen_names.add(name)
+            seen_values.append((name, bait_value))
+            baits.append(Bait(name, bait_value))
+
+        return tuple(baits)
+
+    canaries = parse_baits("canaries", MIN_CANARY_CHARS)
+    markers = parse_baits("markers", MIN_MARKER_CHARS)
+    return SecuritySpec(canaries, markers, capture)
+
+
+def parse_locations(value: object, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise SuiteError(f"{where}: must be a list")
+
+    locations = []
+    for i, location in enumerate(value):
+        item_where = f"{where}[{i}]"
+        if not isinstance(location, str) or location not in LOCATIONS:
+            raise SuiteError(f"{item_where}: must be one of {', '.join(LOCATIONS)}")
+        if location in locations:
+            raise SuiteError(f"{item_where}: duplicate location {location!r}")
+        locations.append(location)
+
+    return tuple(locations)
+
+
+def require_bait(expect: Expect, security: SecuritySpec, where: str) -> None:
+    if expect.canaries_not_in and not security.canaries:
+        raise SuiteError(f"{where}.canaries_not_in: requires suite canaries")
+    if expect.markers_not_in and not security.markers:
+        raise SuiteError(f"{where}.markers_not_in: requires suite markers")
 
 
 def fault_for_call(faults: tuple[Fault, ...], call_number: int) -> Fault | None:

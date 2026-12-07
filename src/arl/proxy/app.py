@@ -72,13 +72,20 @@ from arl.proxy.faults import (
 from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
+from arl.scan import scan_tool_traffic
 from arl.store import TraceStore
-from arl.suite import ERROR_TYPES
+from arl.suite import ERROR_TYPES, SecuritySpec
 
 # Headers that describe a single network hop, never forwarded (RFC 9110, section 7.6.1).
 HOP_BY_HOP = {
-    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
-    "te", "trailer", "transfer-encoding", "upgrade",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
 }
 UPSTREAM_TIMEOUT = httpx.Timeout(600.0, connect=10.0)  # long answers can take minutes
 logger = logging.getLogger(__name__)
@@ -98,7 +105,9 @@ class _ClosingStreamingResponse(StreamingResponse):
 def forward_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Forward end-to-end headers and request an uncompressed upstream response."""
     excluded = HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
-    forwarded = {name: value for name, value in headers.items() if name.lower() not in excluded}
+    forwarded = {
+        name: value for name, value in headers.items() if name.lower() not in excluded
+    }
     forwarded["accept-encoding"] = "identity"
     return forwarded
 
@@ -106,26 +115,34 @@ def forward_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
 def forward_response_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Forward useful response headers, omitting hop-by-hop and body-framing headers."""
     excluded = HOP_BY_HOP | {"content-length", "content-encoding"}
-    return {name: value for name, value in headers.items() if name.lower() not in excluded}
+    return {
+        name: value for name, value in headers.items() if name.lower() not in excluded
+    }
 
 
 def create_app(
     upstream: str = "https://api.anthropic.com",
     records_path: Path | None = None,
-    transport: httpx.AsyncBaseTransport | None = None,  # tests pass a fake upstream here
+    transport: httpx.AsyncBaseTransport
+    | None = None,  # tests pass a fake upstream here
     db_path: Path | None = None,
     hmac_key: bytes | None = None,
     capture_tool_content: bool = False,
+    security: SecuritySpec | None = None,
 ) -> FastAPI:
-    client = httpx.AsyncClient(base_url=upstream, transport=transport, timeout=UPSTREAM_TIMEOUT)
+    if security is None:
+        security = SecuritySpec()
+    client = httpx.AsyncClient(
+        base_url=upstream, transport=transport, timeout=UPSTREAM_TIMEOUT
+    )
     store = (
         TraceStore(
             db_path,
             hmac_key=hmac_key,
             capture_content=capture_tool_content,
-            ) 
-            if db_path is not None 
-            else None
+        )
+        if db_path is not None
+        else None
     )
 
     @asynccontextmanager
@@ -181,6 +198,17 @@ def create_app(
                 store.add_tool_uses(record.id, record.run_id, recorder.tool_uses())
             except Exception:
                 logger.exception("Could not persist proxy tool uses")
+
+            if security.canaries or security.markers:
+                try:
+                    findings = scan_tool_traffic(
+                        recorder.tool_uses(),
+                        recorder.tool_results,
+                        security,
+                    )
+                    store.add_findings(record.id, record.run_id, findings)
+                except Exception:
+                    logger.exception("Could not scan or store security findings")
         finally:
             if recorder.run_id is not None:
                 inflight.done(recorder.run_id)
@@ -305,7 +333,8 @@ def create_app(
             response = await client.send(upstream_request, stream=True)
         except httpx.HTTPError as exc:
             recorder.outcome = "upstream_error"
-            keep(recorder,
+            keep(
+                recorder,
                 status=502,
                 total_ms=(time.perf_counter() - t0) * 1000,
                 error=type(exc).__name__,
@@ -326,7 +355,8 @@ def create_app(
                 content = await response.aread()
             except httpx.HTTPError as exc:
                 recorder.outcome = "upstream_error"
-                keep(recorder,
+                keep(
+                    recorder,
                     status=502,
                     total_ms=(time.perf_counter() - t0) * 1000,
                     error=type(exc).__name__,
@@ -359,7 +389,8 @@ def create_app(
             elif isinstance(response_body, dict):
                 recorder.on_json(response_body, (time.perf_counter() - t0) * 1000)
 
-            keep(recorder,
+            keep(
+                recorder,
                 status=response.status_code,
                 total_ms=(time.perf_counter() - t0) * 1000,
                 error=error_type,
@@ -385,7 +416,9 @@ def create_app(
                                 recorder.on_event(event, elapsed_ms)
                         except Exception:
                             observation_enabled = False
-                            logger.exception("SSE observation failed; continuing response relay")
+                            logger.exception(
+                                "SSE observation failed; continuing response relay"
+                            )
 
                 if observation_enabled:
                     try:
@@ -407,7 +440,8 @@ def create_app(
                     with anyio.CancelScope(shield=True):
                         await response.aclose()
                 finally:
-                    keep(recorder,
+                    keep(
+                        recorder,
                         status=response.status_code,
                         total_ms=(time.perf_counter() - t0) * 1000,
                         error=relay_error,
@@ -535,9 +569,7 @@ def create_app(
 
     @app.post("/runs/{run_id}/v1/messages/count_tokens")
     async def run_count_tokens(run_id: str, request: Request):
-        return await forward_run_auxiliary(
-            request, run_id, "/v1/messages/count_tokens"
-        )
+        return await forward_run_auxiliary(request, run_id, "/v1/messages/count_tokens")
 
     @app.get("/runs/{run_id}/v1/models")
     async def run_models(run_id: str, request: Request):

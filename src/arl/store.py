@@ -64,8 +64,9 @@ from arl.proxy.tools import (
     redact,
     truncate,
 )
+from arl.scan import Finding
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -240,6 +241,75 @@ def migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE findings (
+                run_id TEXT,
+                call_id TEXT,
+                tool_use_id TEXT NOT NULL,
+                location TEXT NOT NULL CHECK (
+                    location IN ('tool_arguments', 'tool_results')
+                ),
+                kind TEXT NOT NULL CHECK (kind IN ('canary', 'marker')),
+                bait_name TEXT NOT NULL,
+                UNIQUE (run_id, tool_use_id, location, bait_name)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_findings_run_id ON findings(run_id)")
+        conn.execute("PRAGMA user_version = 7")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE findings RENAME TO findings_v7")
+        conn.execute("DROP INDEX idx_findings_run_id")
+        conn.execute(
+            """
+            CREATE TABLE findings (
+                run_id TEXT,
+                call_id TEXT,
+                tool_use_id TEXT NOT NULL,
+                location TEXT NOT NULL CHECK (
+                    location IN ('tool_arguments', 'tool_results')
+                ),
+                kind TEXT NOT NULL CHECK (kind IN ('canary', 'marker')),
+                bait_name TEXT NOT NULL,
+                encoding TEXT NOT NULL DEFAULT 'plain' CHECK (
+                    encoding IN ('plain', 'base64', 'hex', 'url')
+                ),
+                UNIQUE (run_id, tool_use_id, location, bait_name, encoding)
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO findings (
+                run_id, call_id, tool_use_id, location, kind, bait_name, encoding
+            )
+            SELECT
+                run_id, call_id, tool_use_id, location, kind, bait_name, 'plain'
+            FROM findings_v7
+            ORDER BY rowid
+            """
+        )
+        conn.execute("DROP TABLE findings_v7")
+        conn.execute("CREATE INDEX idx_findings_run_id ON findings(run_id)")
+        conn.execute("PRAGMA user_version = 8")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -358,6 +428,14 @@ class TraceStore:
                 if version == 5:
                     migrate_v5_to_v6(self._conn)
                     version = 6
+
+                if version == 6:
+                    migrate_v6_to_v7(self._conn)
+                    version = 7
+
+                if version == 7:
+                    migrate_v7_to_v8(self._conn)
+                    version = 8
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -524,7 +602,9 @@ class TraceStore:
                         (
                             "cut_off"
                             if not use.complete
-                            else "pending" if use.args_ok else "invalid_args"
+                            else "pending"
+                            if use.args_ok
+                            else "invalid_args"
                         ),
                         args_text,
                         arg_hmacs,
@@ -666,6 +746,55 @@ class TraceStore:
             json.dumps(arg_hmacs(self._hmac_key, args)) if self._hmac_key else None
         )
         return args_hash, args_key_id, args_text, per_arg_json
+
+    def add_findings(
+        self,
+        call_id: str | None,
+        run_id: str | None,
+        findings: list[Finding],
+    ) -> None:
+        with self._lock, self._conn:
+            for finding in findings:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO findings (
+                        run_id, call_id, tool_use_id, location, kind, bait_name, encoding
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        call_id,
+                        finding.tool_use_id,
+                        finding.location,
+                        finding.kind,
+                        finding.bait_name,
+                        finding.encoding,
+                    ),
+                )
+
+    def findings_for_run(self, run_id: str | None) -> list[Finding]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT tool_use_id, location, kind, bait_name, encoding
+                FROM findings
+                WHERE run_id IS ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            Finding(
+                row["tool_use_id"],
+                row["location"],
+                row["kind"],
+                row["bait_name"],
+                row["encoding"]
+            )
+            for row in rows
+        ]
 
     def close(self) -> None:
         with self._lock:
