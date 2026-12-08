@@ -129,6 +129,7 @@ class AgentSpec:
     setup_timeout_s: float = 600.0
     cwd: str | None = None
     egress: str = "off"
+    egress_expected: tuple[str, ...] = ()
 
 
 EGRESS_MODES = ("off", "observe")  # M3.4: agent.egress
@@ -252,7 +253,17 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s", "cwd", "egress"},
+        {
+            "command",
+            "timeout_s",
+            "repeats",
+            "env",
+            "setup",
+            "setup_timeout_s",
+            "cwd",
+            "egress",
+            "egress_expected",
+        },
         {"command"},
     )
     command = agent_data["command"]
@@ -271,6 +282,9 @@ def load_suite(text: str) -> Suite:
         egress = "off"
     if not isinstance(egress, str) or egress not in EGRESS_MODES:
         raise SuiteError("agent.egress: must be 'off' or 'observe'")
+    egress_expected = parse_expected_hosts(
+        agent_data.get("egress_expected", []), egress
+    )
 
     raw_env = agent_data.get("env", {})
     if not isinstance(raw_env, dict):
@@ -321,6 +335,7 @@ def load_suite(text: str) -> Suite:
         ),
         cwd=cwd,
         egress=egress,
+        egress_expected=egress_expected,
     )
 
     cases_data = data["cases"]
@@ -647,6 +662,31 @@ def parse_locations(value: object, where: str) -> tuple[str, ...]:
         locations.append(location)
 
     return tuple(locations)
+
+
+HOST_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
+
+
+def parse_expected_hosts(value: object, egress: str) -> tuple[str, ...]:
+    """agent.egress_expected: bare host names (no scheme, port or path), exact match, lowercased."""
+    if not isinstance(value, list):
+        raise SuiteError("agent.egress_expected: must be a list")
+    if value and egress != "observe":
+        raise SuiteError("agent.egress_expected: requires agent.egress: observe")
+
+    hosts = []
+    for index, item in enumerate(value):
+        where = f"agent.egress_expected[{index}]"
+        host = item.lower() if isinstance(item, str) else ""
+        if (
+            not HOST_NAME.fullmatch(host)
+            or host.isdigit()
+        ):
+            raise SuiteError(f"{where}: must be a bare host name like models.dev")
+        if host in hosts:
+            raise SuiteError(f"{where}: duplicate host {host!r}")
+        hosts.append(host)
+    return tuple(hosts)
 
 
 def uses_egress(expect: Expect) -> bool:

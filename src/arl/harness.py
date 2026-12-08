@@ -328,7 +328,15 @@ async def _run_repeat(
                     else ()
                 ),
             )
-            checks = tuple(run_checks(case.expect, evidence, hmac_key, security))
+            checks = tuple(
+                run_checks(
+                    case.expect,
+                    evidence,
+                    hmac_key,
+                    security,
+                    agent.egress_expected,
+                )
+            )
         except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
             return result(
                 "harness_error",

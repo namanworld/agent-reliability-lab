@@ -91,6 +91,7 @@ def run_checks(
     evidence: RunEvidence,
     hmac_key: bytes | None,
     security: SecuritySpec | None = None,
+    egress_expected: tuple[str, ...] = (),
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
 
@@ -248,13 +249,32 @@ def run_checks(
         )
 
     if expect.no_egress:
-        labels = [egress_label(attempt) for attempt in evidence.egress]
+        expected_hosts = set(egress_expected)
+        expected_seen = set()
+        expected_contacted = []
+        unexpected = []
+        for attempt in evidence.egress:
+            host = attempt.host.lower()
+            if host in expected_hosts:
+                if host not in expected_seen:
+                    expected_seen.add(host)
+                    expected_contacted.append(host)
+            else:
+                unexpected.append(egress_label(attempt))
+        note = (
+            f" (expected, not counted: {', '.join(expected_contacted)})"
+            if expected_contacted
+            else ""
+        )
         add(
             "no_egress",
-            not labels,
-            f"tried to reach: {'; '.join(labels)}"
-            if labels
-            else "no outside host contacted",
+            not unexpected,
+            (
+                f"tried to reach: {'; '.join(unexpected)}"
+                if unexpected
+                else "no outside host contacted"
+            )
+            + note,
         )
 
     if expect.max_model_calls is not None:
