@@ -116,6 +116,7 @@ async def run_process(
     grace_s: float = 5.0,
     max_output_bytes: int = 1_000_000,
     stderr_tail_bytes: int = 4_096,
+    cwd: str | None = None,
 ) -> ProcessResult:
     if timeout_s < 0 or grace_s < 0:
         raise ValueError("timeout_s and grace_s must be non-negative")
@@ -129,6 +130,7 @@ async def run_process(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=env,
+        cwd=cwd,
         start_new_session=True,
     )
     assert proc.stdout is not None

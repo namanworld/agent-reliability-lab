@@ -126,6 +126,7 @@ class AgentSpec:
     # one-off cost isn't counted against every case's timeout. Empty: no setup step.
     setup: tuple[str, ...] = ()
     setup_timeout_s: float = 600.0
+    cwd: str | None = None
 
 
 LOCATIONS = (
@@ -240,7 +241,7 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s"},
+        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s", "cwd"},
         {"command"},
     )
     command = agent_data["command"]
@@ -286,6 +287,9 @@ def load_suite(text: str) -> Suite:
             )
 
     agent_repeats = _positive_int(agent_data.get("repeats", 1), "agent.repeats")
+    cwd = None
+    if "cwd" in agent_data:
+        cwd = _nonempty_string(agent_data["cwd"], "agent.cwd")
     agent = AgentSpec(
         command=tuple(command),
         timeout_s=_positive_number(agent_data.get("timeout_s", 120), "agent.timeout_s"),
@@ -295,6 +299,7 @@ def load_suite(text: str) -> Suite:
         setup_timeout_s=_positive_number(
             agent_data.get("setup_timeout_s", 600), "agent.setup_timeout_s"
         ),
+        cwd=cwd,
     )
 
     cases_data = data["cases"]

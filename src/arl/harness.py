@@ -246,7 +246,7 @@ async def _run_repeat(
             )
 
         try:
-            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
+            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s, cwd=agent.cwd)
         except (FileNotFoundError, PermissionError) as exc:
             close_quietly()
             return result("harness_error", error=f"cannot start agent: {exc}")
@@ -356,7 +356,7 @@ async def run_setup(
     proc = None
     error: str | None = None
     try:
-        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s)
+        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s, cwd=agent.cwd)
     except (FileNotFoundError, PermissionError) as exc:
         error = f"cannot start setup: {exc}"
 

@@ -124,6 +124,11 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
     return "\n".join(lines)
 
 
+def check_cwd(cwd: str | None) -> None:
+    if cwd is not None and not Path(cwd).is_dir():
+        raise ValueError(f"agent.cwd: not an existing directory: {cwd}")
+
+
 async def run_suite(
     suite: Suite,
     *,
@@ -143,6 +148,7 @@ async def run_suite(
     if unknown_ids:
         raise ValueError(f"unknown case id(s): {', '.join(sorted(unknown_ids))}")
 
+    check_cwd(suite.agent.cwd)
     check_upstream(upstream)
     if transport is None:
         await probe_upstream(upstream)
@@ -330,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
 
     try:
+        check_cwd(suite.agent.cwd)
         check_upstream(args.upstream)
     except ValueError as exc:
         print(f"usage error: {exc}", file=sys.stderr)
