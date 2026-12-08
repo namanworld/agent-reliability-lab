@@ -252,6 +252,7 @@ def build_report_data(
                 result,
                 store.calls_for_run(result.run_id),
                 store.tool_calls_for_run(result.run_id),
+                tuple(store.findings_for_run(result.run_id)),
             )
             for result in results
         ]
@@ -274,6 +275,7 @@ def build_report_data(
                 cases_by_id[score.case_id],
                 evidence_by_case[score.case_id],
                 hmac_key=hmac_key,
+                security=suite.security,
             )
             for score in scores
         }

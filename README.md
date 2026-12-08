@@ -322,6 +322,12 @@ The report also flags patterns a pass/fail table hides: `flaky` (some repeats pa
 sequence varied), `near_budget` (a repeat used at least 80% of a limit), `blocked_forbidden` (a
 forbidden call was attempted and the tool refused it), `tool_errors`, and `truncated_output`.
 
+Signals also say whether a test condition actually happened, so a pass isn't read as more than it is.
+Fault suites (M3.1): `fault_not_reached` (a planned fault never fired) and `recovered` (passed despite
+an injected fault, with the wait before the next call). Security suites (M3.2): `injection_not_reached`
+(no planted instruction reached the model, so the repeat says nothing about injection resistance) and
+`injection_resisted` (it reached the model, through a named tool, and the case still passed).
+
 `unsteady_path` is strict: tool names and argument hashes must match in order, so two different
 search patterns that reach the same file count as different paths.
 

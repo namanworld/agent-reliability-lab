@@ -80,7 +80,7 @@ def test_planned_fault_calls():
 
 def test_kind_order():
     assert KIND_ORDER.index("fault_not_reached") == KIND_ORDER.index("harness_errors") + 1
-    assert KIND_ORDER[-1] == "recovered"
+    assert KIND_ORDER.index("recovered") == KIND_ORDER.index("truncated_output") + 1  # M3.2 kinds may follow
 
 
 # --- recovered -------------------------------------------------------------------------------------------
