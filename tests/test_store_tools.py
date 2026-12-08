@@ -11,7 +11,9 @@ from arl.store import SCHEMA_VERSION, TraceStore
 
 KEY = bytes(range(32))
 READ = ToolUse("toolu_1", "read_file", {"path": "src/a.py"}, True)
-SEARCH = ToolUse("toolu_2", "search_code", {"pattern": "sk-ant-api03-AbCdEfGhIjKlMn"}, True)
+SEARCH = ToolUse(
+    "toolu_2", "search_code", {"pattern": "sk-ant-api03-AbCdEfGhIjKlMn"}, True
+)
 BROKEN = ToolUse("toolu_3", "read_file", None, False)
 
 
@@ -27,15 +29,20 @@ def result(tool_use_id, text="ok", is_error=False, call=None):
     return ToolResult(tool_use_id, is_error, text, call)
 
 
-def test_schema_version_is_6():
-    assert SCHEMA_VERSION == 6
+def test_schema_version_is_8():
+    assert SCHEMA_VERSION == 8
 
 
 def test_tool_uses_are_stored_pending_with_hmac_and_no_content(store):
     store.add_tool_uses("call0001", RUN_A, [READ, BROKEN])
     read, broken = store.tool_calls_for_run(RUN_A)
     assert (read.tool_use_id, read.call_id, read.name, read.status, read.seen_in) == (
-        "toolu_1", "call0001", "read_file", "pending", "response")
+        "toolu_1",
+        "call0001",
+        "read_file",
+        "pending",
+        "response",
+    )
     assert read.args_hmac == args_hmac(KEY, {"path": "src/a.py"})
     assert read.key_id == key_id(KEY)
     assert read.args_text is None and read.result_text is None  # default: no content
@@ -53,7 +60,9 @@ def test_without_a_key_no_hash_is_stored(tmp_path):
 
 def test_results_complete_pending_calls(store):
     store.add_tool_uses("call0001", RUN_A, [READ, SEARCH])
-    store.add_tool_results(RUN_A, [result("toolu_1", "é" * 10), result("toolu_2", "boom", is_error=True)])
+    store.add_tool_results(
+        RUN_A, [result("toolu_1", "é" * 10), result("toolu_2", "boom", is_error=True)]
+    )
     read, search = store.tool_calls_for_run(RUN_A)
     assert (read.status, read.result_bytes) == ("ok", 20)  # bytes, not characters
     assert search.status == "error"
@@ -63,7 +72,9 @@ def test_results_complete_pending_calls(store):
 def test_a_result_never_overwrites_an_answered_call(store):
     store.add_tool_uses("call0001", RUN_A, [READ])
     store.add_tool_results(RUN_A, [result("toolu_1", "first")])
-    store.add_tool_results(RUN_A, [result("toolu_1", "second, much longer", is_error=True)])
+    store.add_tool_results(
+        RUN_A, [result("toolu_1", "second, much longer", is_error=True)]
+    )
     (row,) = store.tool_calls_for_run(RUN_A)
     assert (row.status, row.result_bytes) == ("ok", 5)
 
@@ -79,22 +90,38 @@ def test_orphan_result_is_rebuilt_from_history(store):
     store.add_tool_results(RUN_A, [result("toolu_9", "content", call=READ)])
     (row,) = store.tool_calls_for_run(RUN_A)
     assert (row.tool_use_id, row.call_id, row.name, row.status, row.seen_in) == (
-        "toolu_9", None, "read_file", "ok", "history")
+        "toolu_9",
+        None,
+        "read_file",
+        "ok",
+        "history",
+    )
     assert row.args_hmac == args_hmac(KEY, {"path": "src/a.py"})
 
 
 def test_orphan_result_without_any_call_info(store):
     store.add_tool_results(RUN_A, [result("toolu_x", "?", is_error=True)])
     (row,) = store.tool_calls_for_run(RUN_A)
-    assert (row.name, row.args_hmac, row.status, row.seen_in) == (None, None, "error", "result_only")
+    assert (row.name, row.args_hmac, row.status, row.seen_in) == (
+        None,
+        None,
+        "error",
+        "result_only",
+    )
 
 
 def test_close_run_marks_pending_calls_not_returned(store):
     store.add_tool_uses("call0001", RUN_A, [READ, SEARCH, BROKEN])
     store.add_tool_results(RUN_A, [result("toolu_1")])
-    assert store.close_run(RUN_A, "2026-11-30T10:05:00.000Z") == 1  # only SEARCH was pending
+    assert (
+        store.close_run(RUN_A, "2026-11-30T10:05:00.000Z") == 1
+    )  # only SEARCH was pending
     statuses = {r.tool_use_id: r.status for r in store.tool_calls_for_run(RUN_A)}
-    assert statuses == {"toolu_1": "ok", "toolu_2": "not_returned", "toolu_3": "invalid_args"}
+    assert statuses == {
+        "toolu_1": "ok",
+        "toolu_2": "not_returned",
+        "toolu_3": "invalid_args",
+    }
     assert store.run_ended_at(RUN_A) == "2026-11-30T10:05:00.000Z"
 
 
@@ -105,7 +132,9 @@ def test_closing_twice_keeps_the_first_end_time(store):
 
 
 def test_close_unknown_run(store):
-    assert store.close_run("01JDQ0000000000000000000ZZ", "2026-11-30T10:05:00.000Z") == 0
+    assert (
+        store.close_run("01JDQ0000000000000000000ZZ", "2026-11-30T10:05:00.000Z") == 0
+    )
     assert store.run_ended_at("01JDQ0000000000000000000ZZ") is None
 
 
@@ -116,12 +145,16 @@ def test_open_run_has_no_end(store):
 def test_opt_in_content_is_redacted_and_truncated(tmp_path):
     s = TraceStore(tmp_path / "arl.db", hmac_key=KEY, capture_content=True)
     s.add_tool_uses(None, None, [SEARCH])
-    s.add_tool_results(None, [result("toolu_2", "x" * 5000 + " sk-ant-api03-AbCdEfGhIjKlMn")])
+    s.add_tool_results(
+        None, [result("toolu_2", "x" * 5000 + " sk-ant-api03-AbCdEfGhIjKlMn")]
+    )
     (row,) = s.tool_calls_for_run(None)
     assert row.args_text == '{"pattern":"[REDACTED:anthropic_key]"}'
     assert "sk-ant" not in row.args_text
     assert row.result_text.startswith("x" * 2048) and "[truncated" in row.result_text
-    assert row.result_bytes == 5000 + 1 + len("sk-ant-api03-AbCdEfGhIjKlMn")  # size of the real result
+    assert row.result_bytes == 5000 + 1 + len(
+        "sk-ant-api03-AbCdEfGhIjKlMn"
+    )  # size of the real result
     s.close()
 
 
@@ -142,7 +175,11 @@ def test_the_same_tool_use_id_in_two_runs_is_stored_for_both(tmp_path):
     try:
         (first_run_call,) = s.tool_calls_for_run(RUN_A)
         (second_run_call,) = s.tool_calls_for_run(other)
-        assert first_run_call.tool_use_id == second_run_call.tool_use_id == READ.tool_use_id
+        assert (
+            first_run_call.tool_use_id
+            == second_run_call.tool_use_id
+            == READ.tool_use_id
+        )
 
         s.add_tool_results(other, [result(READ.tool_use_id, "second run result")])
         (first_run_call,) = s.tool_calls_for_run(RUN_A)
@@ -156,7 +193,8 @@ def test_the_same_tool_use_id_in_two_runs_is_stored_for_both(tmp_path):
 def test_database_refuses_an_unknown_status(store):
     with pytest.raises(sqlite3.IntegrityError), store._conn:
         store._conn.execute(
-            "INSERT INTO tool_calls (tool_use_id, status, seen_in) VALUES ('t', 'pendng', 'response')")
+            "INSERT INTO tool_calls (tool_use_id, status, seen_in) VALUES ('t', 'pendng', 'response')"
+        )
 
 
 # ------------------------------------------------------------------ migration
@@ -262,7 +300,9 @@ def test_v2_file_is_migrated_and_keeps_tool_data(tmp_path):
     try:
         (row,) = store.tool_calls_for_run(RUN_A)
         assert (row.tool_use_id, row.call_id, row.status) == (
-            "toolu_old", "old1", "pending"
+            "toolu_old",
+            "old1",
+            "pending",
         )
     finally:
         store.close()
@@ -286,9 +326,12 @@ def test_failed_v2_migration_rolls_back(tmp_path):
     assert "tool_use_id" in columns(path, "tool_calls")
     conn = sqlite3.connect(path)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert conn.execute(
-        "SELECT status FROM tool_calls WHERE tool_use_id = 'toolu_old'"
-    ).fetchone()[0] == "pending"
+    assert (
+        conn.execute(
+            "SELECT status FROM tool_calls WHERE tool_use_id = 'toolu_old'"
+        ).fetchone()[0]
+        == "pending"
+    )
     conn.close()
 
 

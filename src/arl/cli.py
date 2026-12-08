@@ -72,18 +72,17 @@ def exit_code(scores: list[CaseScore]) -> int:
 
 def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
     case_width = max([len("case"), *(len(score.case_id) for score in scores)])
-    lines = [
-        f"{'case':<{case_width}}  {'pass^k':<6}  {'rate':<6}  statuses  problem"
-    ]
+    lines = [f"{'case':<{case_width}}  {'pass^k':<6}  {'rate':<6}  statuses  problem"]
 
     for score in scores:
-        pass_all = "n/a" if score.pass_all is None else (
-            "yes" if score.pass_all else "no"
+        pass_all = (
+            "n/a" if score.pass_all is None else ("yes" if score.pass_all else "no")
         )
         rate = "n/a" if score.pass_rate is None else f"{score.pass_rate:.0%}"
-        statuses = ", ".join(
-            f"{name} {count}" for name, count in sorted(score.counts.items())
-        ) or "none"
+        statuses = (
+            ", ".join(f"{name} {count}" for name, count in sorted(score.counts.items()))
+            or "none"
+        )
 
         case_results = sorted(
             (item for item in results if item.case_id == score.case_id),
@@ -93,7 +92,9 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
         for item in case_results:
             if item.status == "passed":
                 continue
-            failed_check = next((check for check in item.checks if not check.passed), None)
+            failed_check = next(
+                (check for check in item.checks if not check.passed), None
+            )
             stdout = " ".join(item.stdout.split()) if item.stdout is not None else ""
             if len(stdout) > 300:
                 stdout = f"{stdout[:297]}..."
@@ -101,8 +102,16 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
                 stdout = f"{stdout} [stdout truncated by ARL]"
             first_problem = (
                 item.error
-                or (f"stdout before model call: {stdout}" if item.stdout is not None else "")
-                or (f"{failed_check.name}: {failed_check.detail}" if failed_check else "")
+                or (
+                    f"stdout before model call: {stdout}"
+                    if item.stdout is not None
+                    else ""
+                )
+                or (
+                    f"{failed_check.name}: {failed_check.detail}"
+                    if failed_check
+                    else ""
+                )
                 or item.status
             )
             break
@@ -113,6 +122,11 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
         )
 
     return "\n".join(lines)
+
+
+def check_cwd(cwd: str | None) -> None:
+    if cwd is not None and not Path(cwd).is_dir():
+        raise ValueError(f"agent.cwd: not an existing directory: {cwd}")
 
 
 async def run_suite(
@@ -134,21 +148,24 @@ async def run_suite(
     if unknown_ids:
         raise ValueError(f"unknown case id(s): {', '.join(sorted(unknown_ids))}")
 
+    check_cwd(suite.agent.cwd)
     check_upstream(upstream)
     if transport is None:
         await probe_upstream(upstream)
     cases = [case for case in suite.cases if case_ids is None or case.id in case_ids]
+    capture = capture_tool_content or suite.security.capture
     app = create_app(
         upstream=upstream,
         db_path=db_path,
         hmac_key=hmac_key,
-        capture_tool_content=capture_tool_content,
+        capture_tool_content=capture,
+        security=suite.security,
         transport=transport,
     )
     store = TraceStore(
         db_path,
         hmac_key=hmac_key,
-        capture_content=capture_tool_content,
+        capture_content=capture,
     )
     server = task = None
 
@@ -167,7 +184,9 @@ async def run_suite(
             )
             if on_setup is not None:
                 on_setup(setup)
-            seconds = f"{setup.wall_ms / 1000:.1f} s" if setup.wall_ms is not None else "-"
+            seconds = (
+                f"{setup.wall_ms / 1000:.1f} s" if setup.wall_ms is not None else "-"
+            )
             out(f"setup  {'ok' if setup.ok else 'failed'}  {seconds}")
             if not setup.ok:
                 raise SetupFailed(setup)
@@ -186,6 +205,7 @@ async def run_suite(
                     hmac_key=hmac_key,
                     base_env=base_env,
                     faults=app.state.faults,
+                    security=suite.security,
                 )
                 case_results.append(result)
                 all_results.append(result)
@@ -264,7 +284,9 @@ def build_report_data(
         suite=suite_name,
         started_at=started_at,
         finished_at=finished_at,
-        exit_code=exit_code(scores) if exit_code_override is None else exit_code_override,
+        exit_code=exit_code(scores)
+        if exit_code_override is None
+        else exit_code_override,
         scores=scores,
         evidence=evidence,
         signals=signals,
@@ -307,10 +329,14 @@ def main(argv: list[str] | None = None) -> int:
     case_ids = set(args.case) if args.case else None
     unknown = (case_ids or set()) - {case.id for case in suite.cases}
     if unknown:
-        print(f"usage error: unknown case id(s): {', '.join(sorted(unknown))}", file=sys.stderr)
+        print(
+            f"usage error: unknown case id(s): {', '.join(sorted(unknown))}",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
 
     try:
+        check_cwd(suite.agent.cwd)
         check_upstream(args.upstream)
     except ValueError as exc:
         print(f"usage error: {exc}", file=sys.stderr)
@@ -375,7 +401,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             write_report(args.report, render_report(report_data))
         except (OSError, sqlite3.Error) as exc:
-            print(f"warning: could not write report {args.report}: {exc}", file=sys.stderr)
+            print(
+                f"warning: could not write report {args.report}: {exc}", file=sys.stderr
+            )
         else:
             print(f"report: {args.report}")
 

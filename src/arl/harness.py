@@ -10,8 +10,8 @@ ONE REPEAT, IN THIS ORDER (the order is the design; a test checks it)
            late requests for this run are refused from now on
     4. store.close_run(run_id, now)
            pending tool calls -> not_returned
-    5. evidence = answer (stdout) + calls_for_run + tool_calls_for_run + process wall time
-    6. run_checks(case.expect, evidence, hmac_key)
+    5. evidence = answer (stdout) + calls_for_run + tool_calls_for_run + security findings + wall time
+    6. run_checks(case.expect, evidence, hmac_key, security)
 
 STATUS OF A REPEAT (each points to a different fix)
     timeout        process outcome "timeout"         (stuck or too slow: the agent's loop/budgets)
@@ -52,7 +52,14 @@ from arl.proxy.faults import FaultRegistry, InjectedCut
 from arl.proxy.inflight import InflightTracker
 from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
-from arl.suite import BASE_URL_PLACEHOLDER, AgentSpec, Case, build_command, fill
+from arl.suite import (
+    BASE_URL_PLACEHOLDER,
+    AgentSpec,
+    Case,
+    SecuritySpec,
+    build_command,
+    fill,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +156,7 @@ async def run_repeat(
     grace_s: float = 5.0,
     run_id: str | None = None,
     faults: FaultRegistry | None = None,
+    security: SecuritySpec | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
     try:
@@ -167,6 +175,7 @@ async def run_repeat(
             grace_s=grace_s,
             run_id=run_id,
             faults=faults,
+            security=security,
         )
     finally:
         if faults is not None:
@@ -187,6 +196,7 @@ async def _run_repeat(
     grace_s: float,
     run_id: str,
     faults: FaultRegistry | None,
+    security: SecuritySpec | None,
 ) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
     env = agent_env(agent, base_env, base_url)
@@ -236,7 +246,7 @@ async def _run_repeat(
             )
 
         try:
-            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s)
+            proc = await run_process(argv, env, agent.timeout_s, grace_s=grace_s, cwd=agent.cwd)
         except (FileNotFoundError, PermissionError) as exc:
             close_quietly()
             return result("harness_error", error=f"cannot start agent: {exc}")
@@ -284,8 +294,13 @@ async def _run_repeat(
                 calls=calls,
                 tool_calls=store.tool_calls_for_run(run_id),
                 wall_ms=proc.wall_ms,
+                findings=(
+                    tuple(store.findings_for_run(run_id))
+                    if case.expect.canaries_not_in or case.expect.markers_not_in
+                    else ()
+                ),
             )
-            checks = tuple(run_checks(case.expect, evidence, hmac_key))
+            checks = tuple(run_checks(case.expect, evidence, hmac_key, security))
         except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
             return result(
                 "harness_error",
@@ -341,7 +356,7 @@ async def run_setup(
     proc = None
     error: str | None = None
     try:
-        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s)
+        proc = await run_process(argv, env, agent.setup_timeout_s, grace_s=grace_s, cwd=agent.cwd)
     except (FileNotFoundError, PermissionError) as exc:
         error = f"cannot start setup: {exc}"
 

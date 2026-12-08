@@ -62,12 +62,15 @@ def bodies(n):
 
 # --- the assembler -----------------------------------------------------------------------------------------
 
+
 def test_a_finished_block_is_complete():
     asm = ToolUseAssembler()
     for body in bodies(len(EVENTS)):
         asm.on_event(body)
     (use,) = asm.finish()
-    assert use == ToolUse("toolu_1", "search_code", {"query": "def percentile"}, True, complete=True)
+    assert use == ToolUse(
+        "toolu_1", "search_code", {"query": "def percentile"}, True, complete=True
+    )
 
 
 @pytest.mark.parametrize("events", [TOOL_START, TOOL_DELTA])
@@ -78,7 +81,12 @@ def test_a_block_without_its_stop_is_not_complete(events):
         asm.on_event(body)
     (use,) = asm.finish()
     assert (use.tool_use_id, use.name, use.args, use.args_ok, use.complete) == (
-        "toolu_1", "search_code", None, False, False)
+        "toolu_1",
+        "search_code",
+        None,
+        False,
+        False,
+    )
 
 
 def test_complete_defaults_to_true():
@@ -87,10 +95,25 @@ def test_complete_defaults_to_true():
 
 def test_a_finished_block_with_bad_json_is_complete_but_invalid():
     asm = ToolUseAssembler()
-    asm.on_event({"type": "content_block_start", "index": 0,
-                  "content_block": {"type": "tool_use", "id": "toolu_x", "name": "read_file", "input": {}}})
-    asm.on_event({"type": "content_block_delta", "index": 0,
-                  "delta": {"type": "input_json_delta", "partial_json": "{\"path\": "}})
+    asm.on_event(
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {
+                "type": "tool_use",
+                "id": "toolu_x",
+                "name": "read_file",
+                "input": {},
+            },
+        }
+    )
+    asm.on_event(
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": '{"path": '},
+        }
+    )
     asm.on_event({"type": "content_block_stop", "index": 0})
     (use,) = asm.finish()
     assert (use.args_ok, use.complete) == (False, True)
@@ -98,10 +121,17 @@ def test_a_finished_block_with_bad_json_is_complete_but_invalid():
 
 # --- through the proxy into the store -------------------------------------------------------------------------
 
+
 def make(db):
-    app = create_app(upstream="https://api.test", transport=httpx.MockTransport(FakeAnthropic().handler),
-                     db_path=db, hmac_key=KEY)
-    return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy")
+    app = create_app(
+        upstream="https://api.test",
+        transport=httpx.MockTransport(FakeAnthropic().handler),
+        db_path=db,
+        hmac_key=KEY,
+    )
+    return app, httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+    )
 
 
 async def run_with(fault, tmp_path):
@@ -111,7 +141,11 @@ async def run_with(fault, tmp_path):
     app.state.faults.set(run_id, (fault,))
     async with app.router.lifespan_context(app), client:
         try:
-            await client.post(f"/runs/{run_id}/v1/messages", json={**REQUEST, "stream": True}, headers=HEADERS)
+            await client.post(
+                f"/runs/{run_id}/v1/messages",
+                json={**REQUEST, "stream": True},
+                headers=HEADERS,
+            )
         except InjectedCut:
             pass  # the in-memory transport hands the cut to the client; a real server drops the socket
     store = TraceStore(db, hmac_key=KEY)
@@ -121,19 +155,30 @@ async def run_with(fault, tmp_path):
         store.close()
 
 
-@pytest.mark.parametrize("fault", [
-    Fault("stream_error", 1, after_events=TOOL_START),
-    Fault("stream_error", 1, after_events=TOOL_DELTA),
-    Fault("cut_stream", 1, after_events=TOOL_DELTA),
-])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        Fault("stream_error", 1, after_events=TOOL_START),
+        Fault("stream_error", 1, after_events=TOOL_DELTA),
+        Fault("cut_stream", 1, after_events=TOOL_DELTA),
+    ],
+)
 async def test_a_tool_call_cut_by_a_fault_is_stored_as_cut_off(fault, tmp_path):
     (row,) = await run_with(fault, tmp_path)
-    assert (row.tool_use_id, row.name, row.status) == ("toolu_1", "search_code", "cut_off")
-    assert row.args_hmac is None and row.arg_hmacs is None  # no finished arguments to hash
+    assert (row.tool_use_id, row.name, row.status) == (
+        "toolu_1",
+        "search_code",
+        "cut_off",
+    )
+    assert (
+        row.args_hmac is None and row.arg_hmacs is None
+    )  # no finished arguments to hash
 
 
 async def test_a_finished_tool_call_is_still_pending(tmp_path):
-    (row,) = await run_with(Fault("stream_error", 1, after_events=TOOL_DELTA + 1), tmp_path)
+    (row,) = await run_with(
+        Fault("stream_error", 1, after_events=TOOL_DELTA + 1), tmp_path
+    )
     assert row.status == "pending" and row.args_hmac is not None
 
 
@@ -143,7 +188,11 @@ async def test_close_run_leaves_cut_off_alone(tmp_path):
     run_id = new_ulid()
     app.state.faults.set(run_id, (Fault("stream_error", 1, after_events=TOOL_START),))
     async with app.router.lifespan_context(app), client:
-        await client.post(f"/runs/{run_id}/v1/messages", json={**REQUEST, "stream": True}, headers=HEADERS)
+        await client.post(
+            f"/runs/{run_id}/v1/messages",
+            json={**REQUEST, "stream": True},
+            headers=HEADERS,
+        )
     store = TraceStore(db)
     try:
         store.close_run(run_id, "2026-12-05T00:00:00Z")
@@ -154,6 +203,7 @@ async def test_close_run_leaves_cut_off_alone(tmp_path):
 
 # --- checks and signals -----------------------------------------------------------------------------------------
 
+
 def row(status, name="Grep", args=None):
     if status == "cut_off":
         return tool(name, "cut_off", None)  # no finished arguments: no hash
@@ -162,7 +212,11 @@ def row(status, name="Grep", args=None):
 
 def unfinished_check(rows):
     evidence = RunEvidence("answer", [], rows, 1.0)
-    (check,) = [c for c in run_checks(Expect(), evidence, KEY) if c.name == "no_unfinished_tools"]
+    (check,) = [
+        c
+        for c in run_checks(Expect(), evidence, KEY)
+        if c.name == "no_unfinished_tools"
+    ]
     return check
 
 
@@ -182,6 +236,7 @@ def test_cut_off_is_not_part_of_the_tool_path():
 
 # --- schema v6 ------------------------------------------------------------------------------------------------
 
+
 def make_v5_file(path):
     make_v2_file(path)
     conn = sqlite3.connect(path)
@@ -190,26 +245,35 @@ def make_v5_file(path):
     conn.close()
 
 
-def test_schema_version_is_6():
-    assert SCHEMA_VERSION == 6
-
-
 def test_v5_file_is_rebuilt_keeping_every_row_and_index(tmp_path):
     path = tmp_path / "arl.db"
     make_v5_file(path)
     TraceStore(path).close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
-        assert conn.execute("SELECT tool_use_id, status FROM tool_calls").fetchall() == [("toolu_old", "pending")]  # as make_v2_file wrote it
-        indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert (
+            conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        )  # v6 rebuild, then later steps
+        assert conn.execute(
+            "SELECT tool_use_id, status FROM tool_calls"
+        ).fetchall() == [("toolu_old", "pending")]  # as make_v2_file wrote it
+        indexes = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+        }
         assert {"idx_tool_calls_run_id", "idx_tool_calls_unassigned_id"} <= indexes
-        assert "tool_calls_v5" not in {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        assert "tool_calls_v5" not in {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master")
+        }
         cols = [r[1] for r in conn.execute("PRAGMA table_info(tool_calls)")]
         assert "arg_hmacs" in cols  # the v4 column survives the rebuild
-        conn.execute("UPDATE tool_calls SET status = 'cut_off'")  # the new CHECK allows it
+        conn.execute(
+            "UPDATE tool_calls SET status = 'cut_off'"
+        )  # the new CHECK allows it
         with pytest.raises(sqlite3.IntegrityError):
-            conn.execute("UPDATE tool_calls SET status = 'exploded'")  # and still rejects the rest
+            conn.execute(
+                "UPDATE tool_calls SET status = 'exploded'"
+            )  # and still rejects the rest
     finally:
         conn.close()
 
@@ -218,7 +282,9 @@ def test_failed_v6_migration_rolls_back(tmp_path):
     path = tmp_path / "arl.db"
     make_v5_file(path)
     conn = sqlite3.connect(path)
-    conn.execute("CREATE TABLE tool_calls_v5 (x)")  # the rename inside the migration will now fail
+    conn.execute(
+        "CREATE TABLE tool_calls_v5 (x)"
+    )  # the rename inside the migration will now fail
     conn.commit()
     conn.close()
     with pytest.raises(sqlite3.OperationalError):
@@ -234,5 +300,7 @@ def test_failed_v6_migration_rolls_back(tmp_path):
 def test_json_of_fixture_tool_block():
     """Guard for the constants above: the fixture's tool block really is events 7-9."""
     assert EVENTS[TOOL_START - 1][1]["content_block"]["type"] == "tool_use"
-    assert json.loads(EVENTS[TOOL_DELTA - 1][1]["delta"]["partial_json"]) == {"query": "def percentile"}
+    assert json.loads(EVENTS[TOOL_DELTA - 1][1]["delta"]["partial_json"]) == {
+        "query": "def percentile"
+    }
     assert EVENTS[TOOL_DELTA][0] == "content_block_stop"
