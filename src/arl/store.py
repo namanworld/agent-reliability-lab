@@ -53,6 +53,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from arl.egress import EgressAttempt
 from arl.proxy.record import CallRecord
 from arl.proxy.tools import (
     ToolResult,
@@ -64,9 +65,9 @@ from arl.proxy.tools import (
     redact,
     truncate,
 )
-from arl.scan import Finding
+from arl.scan import Finding, Hit
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -310,6 +311,30 @@ def migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE egress (
+                run_id TEXT NOT NULL,
+                method TEXT NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                canary_hits TEXT NOT NULL,
+                marker_hits TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_egress_run_id ON egress(run_id)")
+        conn.execute("PRAGMA user_version = 9")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -436,6 +461,10 @@ class TraceStore:
                 if version == 7:
                     migrate_v7_to_v8(self._conn)
                     version = 8
+
+                if version == 8:
+                    migrate_v8_to_v9(self._conn)
+                    version = 9
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -675,6 +704,58 @@ class TraceStore:
                         arg_hmacs,
                     ),
                 )
+
+    def add_egress(self, run_id: str, attempts: list[EgressAttempt]) -> None:
+        with self._lock, self._conn:
+            for attempt in attempts:
+                canary_hits = json.dumps(
+                    [[hit.bait_name, hit.encoding] for hit in attempt.canary_hits]
+                )
+                marker_hits = json.dumps(
+                    [[hit.bait_name, hit.encoding] for hit in attempt.marker_hits]
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO egress (
+                        run_id, method, scheme, host, port, canary_hits, marker_hits
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        attempt.method,
+                        attempt.scheme,
+                        redact(attempt.host),
+                        attempt.port,
+                        canary_hits,
+                        marker_hits,
+                    ),
+                )
+
+    def egress_for_run(self, run_id: str) -> list[EgressAttempt]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, method, scheme, host, port, canary_hits, marker_hits
+                FROM egress
+                WHERE run_id = ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            EgressAttempt(
+                row["run_id"],
+                row["method"],
+                row["scheme"],
+                row["host"],
+                row["port"],
+                tuple(Hit(name, encoding) for name, encoding in json.loads(row["canary_hits"])),
+                tuple(Hit(name, encoding) for name, encoding in json.loads(row["marker_hits"])),
+            )
+            for row in rows
+        ]
 
     def close_run(self, run_id: str, ended_at: str) -> int:
         with self._lock, self._conn:

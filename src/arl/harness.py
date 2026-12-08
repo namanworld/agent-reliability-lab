@@ -47,6 +47,7 @@ from typing import Literal
 import uvicorn
 
 from arl.checks import CheckResult, RunEvidence, passed, run_checks
+from arl.egress import EgressGuard, proxy_env
 from arl.ids import new_ulid
 from arl.proxy.faults import FaultRegistry, InjectedCut
 from arl.proxy.inflight import InflightTracker
@@ -59,6 +60,7 @@ from arl.suite import (
     SecuritySpec,
     build_command,
     fill,
+    uses_egress,
 )
 
 logger = logging.getLogger(__name__)
@@ -129,12 +131,14 @@ class SetupFailed(RuntimeError):
         self.result = result
 
 
-def agent_env(agent: AgentSpec, base_env: dict[str, str] | None, base_url: str) -> dict[str, str]:
+def agent_env(agent: AgentSpec, base_env: dict[str, str] | None, base_url: str, extra: dict[str, str] | None = None) -> dict[str, str]:
     """The environment for one agent process: base, then the suite's env (placeholders
     filled), then ARL's base URL last, so the suite can never point the agent elsewhere."""
     env = dict(os.environ) if base_env is None else dict(base_env)
     env.update({name: fill(value, {BASE_URL_PLACEHOLDER: base_url}) for name, value in agent.env})
     env["ANTHROPIC_BASE_URL"] = base_url
+    if extra:
+        env.update(extra)
     return env
 
 
@@ -157,11 +161,14 @@ async def run_repeat(
     run_id: str | None = None,
     faults: FaultRegistry | None = None,
     security: SecuritySpec | None = None,
+    egress: EgressGuard | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
     try:
         if case.faults and faults is not None:
             faults.set(run_id, case.faults)
+        if egress is not None:
+            egress.set_run(run_id)
         return await _run_repeat(
             case,
             agent,
@@ -176,10 +183,13 @@ async def run_repeat(
             run_id=run_id,
             faults=faults,
             security=security,
+            egress=egress,
         )
     finally:
         if faults is not None:
             faults.clear(run_id)
+        if egress is not None:
+            egress.clear_run()
 
 
 async def _run_repeat(
@@ -197,9 +207,11 @@ async def _run_repeat(
     run_id: str,
     faults: FaultRegistry | None,
     security: SecuritySpec | None,
+    egress: EgressGuard | None,
 ) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
-    env = agent_env(agent, base_env, base_url)
+    extra = proxy_env(egress.proxy_url, base_url) if egress is not None else None
+    env = agent_env(agent, base_env, base_url, extra=extra)
     argv = build_command(agent, case.question, base_url=base_url)
 
     def result(
@@ -234,6 +246,8 @@ async def _run_repeat(
         run_closed = True
         try:
             store.close_run(run_id, now_iso())
+            if egress is not None:
+                store.add_egress(run_id, egress.attempts_for_run(run_id))
         except Exception:
             logger.exception("Could not close run %s during cleanup", run_id)
 
@@ -243,6 +257,13 @@ async def _run_repeat(
             return result(
                 "harness_error",
                 error="case has faults but no fault registry was provided",
+            )
+
+        if agent.egress == "observe" and egress is None:
+            close_quietly()
+            return result(
+                "harness_error",
+                error="agent.egress=observe but no egress guard was provided",
             )
 
         try:
@@ -266,6 +287,8 @@ async def _run_repeat(
         calls_read = False
         try:
             store.close_run(run_id, now_iso())
+            if egress is not None:
+                store.add_egress(run_id, egress.attempts_for_run(run_id))
             calls = store.calls_for_run(run_id)
             calls_read = True
             if calls and all(call.outcome == "upstream_error" for call in calls):
@@ -297,6 +320,11 @@ async def _run_repeat(
                 findings=(
                     tuple(store.findings_for_run(run_id))
                     if case.expect.canaries_not_in or case.expect.markers_not_in
+                    else ()
+                ),
+                egress=(
+                    tuple(store.egress_for_run(run_id))
+                    if uses_egress(case.expect)
                     else ()
                 ),
             )

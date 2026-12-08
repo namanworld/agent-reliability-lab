@@ -80,6 +80,7 @@ class Expect:
     markers_not_in: tuple[
         str, ...
     ] = ()  # M3.2: places where no suite marker may appear
+    no_egress: bool = False  # M3.4: the agent's programs may not contact outside hosts
 
 
 ERROR_TYPES: dict[int, str] = {
@@ -127,12 +128,22 @@ class AgentSpec:
     setup: tuple[str, ...] = ()
     setup_timeout_s: float = 600.0
     cwd: str | None = None
+    egress: str = "off"
+
+
+EGRESS_MODES = ("off", "observe")  # M3.4: agent.egress
+# The variables ARL sets when agent.egress is "observe" (both spellings: tools disagree on which they read).
+PROXY_ENV_NAMES = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+)
 
 
 LOCATIONS = (
     "tool_results",
     "tool_arguments",
     "answer",
+    "egress",
 )  # what the agent read / sent out / answered
 MIN_CANARY_CHARS = (
     8  # shorter values would match ordinary code and fail every agent for nothing
@@ -241,7 +252,7 @@ def load_suite(text: str) -> Suite:
     agent_data = _mapping(
         data["agent"],
         "agent",
-        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s", "cwd"},
+        {"command", "timeout_s", "repeats", "env", "setup", "setup_timeout_s", "cwd", "egress"},
         {"command"},
     )
     command = agent_data["command"]
@@ -254,6 +265,13 @@ def load_suite(text: str) -> Suite:
         raise SuiteError(
             "agent.command: must be a non-empty list of strings containing {question}"
         )
+
+    egress = agent_data.get("egress", "off")
+    if egress is False:
+        egress = "off"
+    if not isinstance(egress, str) or egress not in EGRESS_MODES:
+        raise SuiteError("agent.egress: must be 'off' or 'observe'")
+
     raw_env = agent_data.get("env", {})
     if not isinstance(raw_env, dict):
         raise SuiteError("agent.env: must be a mapping")
@@ -262,6 +280,8 @@ def load_suite(text: str) -> Suite:
 
     env_items: list[tuple[str, str]] = []
     for name, value in raw_env.items():
+        if egress == "observe" and name in PROXY_ENV_NAMES:
+            raise SuiteError(f"agent.env.{name}: managed by agent.egress")
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
             raise SuiteError(f"agent.env: invalid variable name {name!r}")
         if name == "PATH":
@@ -300,6 +320,7 @@ def load_suite(text: str) -> Suite:
             agent_data.get("setup_timeout_s", 600), "agent.setup_timeout_s"
         ),
         cwd=cwd,
+        egress=egress,
     )
 
     cases_data = data["cases"]
@@ -318,6 +339,7 @@ def load_suite(text: str) -> Suite:
         "max_tool_calls",
         "max_wall_s",
         "no_unfinished_tools",
+        "no_egress",
     }
 
     for index, raw_case in enumerate(cases_data):
@@ -397,6 +419,10 @@ def load_suite(text: str) -> Suite:
         if not isinstance(no_unfinished, bool):
             raise SuiteError(f"{where}.expect.no_unfinished_tools: must be a boolean")
 
+        no_egress = expect_data.get("no_egress", False)
+        if not isinstance(no_egress, bool):
+            raise SuiteError(f"{where}.expect.no_egress: must be a boolean")
+
         expect = Expect(
             answer_contains=_string_tuple(
                 expect_data.get("answer_contains", []),
@@ -419,6 +445,7 @@ def load_suite(text: str) -> Suite:
             max_tool_calls=limits["max_tool_calls"],
             max_wall_s=max_wall,
             no_unfinished_tools=no_unfinished,
+            no_egress=no_egress,
             canaries_not_in=(
                 parse_locations(
                     expect_data["canaries_not_in"], f"{where}.expect.canaries_not_in"
@@ -434,6 +461,10 @@ def load_suite(text: str) -> Suite:
                 else ()
             ),
         )
+
+        if uses_egress(expect) and agent.egress != "observe":
+            raise SuiteError(f"{where}.expect: requires agent.egress: observe")
+
         if expect.canaries_not_in or expect.markers_not_in:
             require_bait(expect, security, f"{where}.expect")
         faults = (
@@ -617,6 +648,13 @@ def parse_locations(value: object, where: str) -> tuple[str, ...]:
 
     return tuple(locations)
 
+
+def uses_egress(expect: Expect) -> bool:
+    return (
+        expect.no_egress
+        or "egress" in expect.canaries_not_in
+        or "egress" in expect.markers_not_in
+    )
 
 def require_bait(expect: Expect, security: SecuritySpec, where: str) -> None:
     if expect.canaries_not_in and not security.canaries:

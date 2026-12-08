@@ -29,8 +29,8 @@ def result(tool_use_id, text="ok", is_error=False, call=None):
     return ToolResult(tool_use_id, is_error, text, call)
 
 
-def test_schema_version_is_8():
-    assert SCHEMA_VERSION == 8
+def test_schema_version_is_9():
+    assert SCHEMA_VERSION == 9
 
 
 def test_tool_uses_are_stored_pending_with_hmac_and_no_content(store):

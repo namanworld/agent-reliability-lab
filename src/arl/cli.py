@@ -34,6 +34,7 @@ from pathlib import Path
 
 import httpx
 
+from arl.egress import EgressGuard
 from arl.harness import (
     CaseScore,
     RepeatResult,
@@ -169,8 +170,16 @@ async def run_suite(
     )
     server = task = None
 
+    egress = (
+        EgressGuard(suite.security)
+        if suite.agent.egress == "observe"
+        else None
+    )
+
     try:
         server, task, proxy_url = await start_proxy(app)
+        if egress is not None:
+            await egress.start()
         all_results: list[RepeatResult] = []
         scores: list[CaseScore] = []
 
@@ -206,6 +215,7 @@ async def run_suite(
                     base_env=base_env,
                     faults=app.state.faults,
                     security=suite.security,
+                    egress=egress,
                 )
                 case_results.append(result)
                 all_results.append(result)
@@ -216,10 +226,14 @@ async def run_suite(
         return scores, all_results
     finally:
         try:
-            if server is not None:
-                await stop_proxy(server, task)
+            if egress is not None:
+                await egress.close()
         finally:
-            store.close()
+            try:
+                if server is not None:
+                    await stop_proxy(server, task)
+            finally:
+                store.close()
 
 
 def _positive_repeats(value: str) -> int:
