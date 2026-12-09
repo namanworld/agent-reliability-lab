@@ -312,10 +312,25 @@ async def _run_repeat(
                     error="agent exited successfully without making any model calls through the proxy",
                 )
 
+            tool_calls = store.tool_calls_for_run(run_id)
+            if (
+                agent.tool_adapter != "none"
+                and any(call.status in ("ok", "error") for call in tool_calls)
+                and not store.hook_events_for_run(run_id)
+            ):
+                return result(
+                    "harness_error",
+                    proc=proc,
+                    error=(
+                        f"tool_adapter {agent.tool_adapter}: tools ran but the agent "
+                        "never called ARL's hook desk"
+                    ),
+                )
+
             evidence = RunEvidence(
                 answer=proc.stdout,
                 calls=calls,
-                tool_calls=store.tool_calls_for_run(run_id),
+                tool_calls=tool_calls,
                 wall_ms=proc.wall_ms,
                 findings=(
                     tuple(store.findings_for_run(run_id))

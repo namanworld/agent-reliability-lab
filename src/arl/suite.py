@@ -47,6 +47,8 @@ from dataclasses import dataclass
 
 import yaml
 
+from arl.proxy.hooks import claude_code_hook_settings
+
 PLACEHOLDER = "{question}"
 BASE_URL_PLACEHOLDER = "{arl_base_url}"
 CASE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -130,6 +132,7 @@ class AgentSpec:
     cwd: str | None = None
     egress: str = "off"
     egress_expected: tuple[str, ...] = ()
+    tool_adapter: str = "none"
 
 
 EGRESS_MODES = ("off", "observe")  # M3.4: agent.egress
@@ -263,6 +266,7 @@ def load_suite(text: str) -> Suite:
             "cwd",
             "egress",
             "egress_expected",
+            "tool_adapter",
         },
         {"command"},
     )
@@ -284,6 +288,9 @@ def load_suite(text: str) -> Suite:
         raise SuiteError("agent.egress: must be 'off' or 'observe'")
     egress_expected = parse_expected_hosts(
         agent_data.get("egress_expected", []), egress
+    )
+    tool_adapter = parse_tool_adapter(
+        agent_data.get("tool_adapter", "none"), command
     )
 
     raw_env = agent_data.get("env", {})
@@ -336,6 +343,7 @@ def load_suite(text: str) -> Suite:
         cwd=cwd,
         egress=egress,
         egress_expected=egress_expected,
+        tool_adapter=tool_adapter,
     )
 
     cases_data = data["cases"]
@@ -692,12 +700,12 @@ def parse_expected_hosts(value: object, egress: str) -> tuple[str, ...]:
 TOOL_ADAPTERS = ("none", "claude_code")  # M3.4 layer 2: agent.tool_adapter
 
 
-def parse_tool_adapter(value: object, command: list) -> str:
-    """agent.tool_adapter: which agent's hook "driver" ARL plugs in. The suite never writes hook JSON."""
-    # TODO (L2.2): value must be in TOOL_ADAPTERS -> else SuiteError("agent.tool_adapter: ...")
-    # "claude_code" with "--settings" already in the command -> SuiteError naming --settings
-    #   (ARL adds its own; two would be ambiguous). Return the value.
-    raise NotImplementedError
+def parse_tool_adapter(value: object, command: list[str]) -> str:
+    if not isinstance(value, str) or value not in TOOL_ADAPTERS:
+        raise SuiteError("agent.tool_adapter: must be 'none' or 'claude_code'")
+    if value == "claude_code" and "--settings" in command:
+        raise SuiteError("agent.tool_adapter: --settings is managed by ARL")
+    return value
 
 
 def uses_egress(expect: Expect) -> bool:
@@ -730,4 +738,7 @@ def build_command(
     if base_url is not None:
         values[BASE_URL_PLACEHOLDER] = base_url
 
-    return [fill(part, values) for part in agent.command]
+    argv = [fill(part, values) for part in agent.command]
+    if agent.tool_adapter == "claude_code" and base_url is not None:
+        argv.extend(["--settings", claude_code_hook_settings(base_url)])
+    return argv
