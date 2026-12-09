@@ -51,9 +51,11 @@ import json
 import sqlite3
 import threading
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from arl.egress import EgressAttempt
+from arl.proxy.hooks import HookEvent
 from arl.proxy.record import CallRecord
 from arl.proxy.tools import (
     ToolResult,
@@ -67,7 +69,7 @@ from arl.proxy.tools import (
 )
 from arl.scan import Finding, Hit
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -335,6 +337,31 @@ def migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE tool_hooks (
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                event TEXT NOT NULL CHECK (
+                    event IN ('PreToolUse', 'PostToolUse', 'PostToolUseFailure')
+                ),
+                tool_use_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                duration_ms INTEGER,
+                is_interrupt INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_tool_hooks_run_id ON tool_hooks(run_id)")
+        conn.execute("PRAGMA user_version = 10")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -465,6 +492,10 @@ class TraceStore:
                 if version == 8:
                     migrate_v8_to_v9(self._conn)
                     version = 9
+
+                if version == 9:
+                    migrate_v9_to_v10(self._conn)
+                    version = 10
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -753,6 +784,59 @@ class TraceStore:
                 row["port"],
                 tuple(Hit(name, encoding) for name, encoding in json.loads(row["canary_hits"])),
                 tuple(Hit(name, encoding) for name, encoding in json.loads(row["marker_hits"])),
+            )
+            for row in rows
+        ]
+
+    def add_hook_event(self, hook: HookEvent) -> None:
+        created_at = (
+            datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO runs (run_id, created_at)
+                VALUES (?, ?)
+                """,
+                (hook.run_id, created_at),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO tool_hooks (
+                    run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    hook.run_id,
+                    hook.event,
+                    hook.tool_use_id,
+                    hook.tool_name,
+                    hook.duration_ms,
+                    int(hook.is_interrupt),
+                ),
+            )
+
+    def hook_events_for_run(self, run_id: str) -> list[HookEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt
+                FROM tool_hooks
+                WHERE run_id = ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            HookEvent(
+                row["run_id"],
+                row["event"],
+                row["tool_use_id"],
+                row["tool_name"],
+                row["duration_ms"],
+                bool(row["is_interrupt"]),
             )
             for row in rows
         ]

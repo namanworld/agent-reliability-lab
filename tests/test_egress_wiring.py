@@ -134,13 +134,13 @@ def test_egress_round_trip_redacts_the_host(tmp_path):
         store.close()
 
 
-def test_a_v5_file_migrates_to_v9(tmp_path):
+def test_a_v5_file_migrates_to_the_latest_with_the_egress_table(tmp_path):
     path = tmp_path / "arl.db"
     make_v5_file(path)
     TraceStore(path).close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 9
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         cols = [r[1] for r in conn.execute("PRAGMA table_info(egress)")]
         assert cols == ["run_id", "method", "scheme", "host", "port", "canary_hits", "marker_hits"]
         assert "idx_egress_run_id" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}

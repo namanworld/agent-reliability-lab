@@ -689,6 +689,17 @@ def parse_expected_hosts(value: object, egress: str) -> tuple[str, ...]:
     return tuple(hosts)
 
 
+TOOL_ADAPTERS = ("none", "claude_code")  # M3.4 layer 2: agent.tool_adapter
+
+
+def parse_tool_adapter(value: object, command: list) -> str:
+    """agent.tool_adapter: which agent's hook "driver" ARL plugs in. The suite never writes hook JSON."""
+    # TODO (L2.2): value must be in TOOL_ADAPTERS -> else SuiteError("agent.tool_adapter: ...")
+    # "claude_code" with "--settings" already in the command -> SuiteError naming --settings
+    #   (ARL adds its own; two would be ambiguous). Return the value.
+    raise NotImplementedError
+
+
 def uses_egress(expect: Expect) -> bool:
     return (
         expect.no_egress

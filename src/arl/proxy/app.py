@@ -69,6 +69,7 @@ from arl.proxy.faults import (
     error_event,
     status_fault_response,
 )
+from arl.proxy.hooks import HOOK_EVENTS, HookEvent, parse_hook_event
 from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
@@ -158,6 +159,7 @@ def create_app(
 
     app = FastAPI(title="ARL LLM proxy", lifespan=lifespan)
     app.state.records: list[CallRecord] = []
+    app.state.hook_events: list[HookEvent] = []
     app.state.inflight = InflightTracker()
     app.state.faults = FaultRegistry()
     inflight = app.state.inflight
@@ -560,6 +562,35 @@ def create_app(
         return await forward_unrecorded(
             request, f"/v1/models/{quote(model_id, safe='')}"
         )
+
+    @app.post("/runs/{run_id}/hooks/{event}")
+    async def run_hook(run_id: str, event: str, request: Request) -> Response:
+        if not is_ulid(run_id):
+            return invalid_run_id_response()
+        if event not in HOOK_EVENTS:
+            return Response(status_code=404)
+        if inflight.is_closed(run_id):
+            return closed_run_response()
+
+        try:
+            body = await request.json()
+        except ValueError:
+            return Response(status_code=400)
+        hook = parse_hook_event(run_id, event, body)
+        if hook is None:
+            return Response(status_code=400)
+
+        inflight.start(run_id)
+        try:
+            app.state.hook_events.append(hook)
+            if store is not None:
+                store.add_hook_event(hook)
+        except Exception:
+            logger.exception("Could not store hook event")
+        finally:
+            inflight.done(run_id)
+
+        return Response(status_code=200)
 
     @app.post("/runs/{run_id}/v1/messages")
     async def run_messages(run_id: str, request: Request):
