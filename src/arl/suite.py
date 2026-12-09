@@ -110,6 +110,21 @@ class Fault:
     )
 
 
+TOOL_FAULT_KINDS = ("deny", "delay")  # M3.4 L2.3: faults ARL can make a TOOL have
+MAX_TOOL_DELAY_S = 8.0  # stays under the hook desk's timeout (HOOK_TIMEOUT_S = 10)
+MAX_TOOL_FAULT_MESSAGE = 500
+
+
+@dataclass(frozen=True)
+class ToolFault:
+    tool: str  # the agent's own tool name, exact (Claude Code: "Read", "Bash", ...)
+    kind: str  # one of TOOL_FAULT_KINDS
+    on_call: int  # first call OF THIS TOOL it applies to, 1-based, within one run
+    times: int = 1  # how many consecutive calls of this tool
+    message: str | None = None  # kind "deny" only: what the agent is told
+    seconds: float | None = None  # kind "delay" only: > 0 and <= MAX_TOOL_DELAY_S
+
+
 @dataclass(frozen=True)
 class Case:
     id: str
@@ -117,6 +132,7 @@ class Case:
     repeats: int
     expect: Expect
     faults: tuple[Fault, ...] = ()
+    tool_faults: tuple[ToolFault, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -370,7 +386,7 @@ def load_suite(text: str) -> Suite:
         case_data = _mapping(
             raw_case,
             where,
-            {"id", "question", "repeats", "expect", "faults"},
+            {"id", "question", "repeats", "expect", "faults", "tool_faults"},
         )
 
         case_id = _nonempty_string(case_data.get("id"), f"{where}.id")
@@ -495,6 +511,15 @@ def load_suite(text: str) -> Suite:
             if "faults" in case_data
             else ()
         )
+        tool_faults = (
+            parse_tool_faults(case_data["tool_faults"], f"{where}.tool_faults")
+            if "tool_faults" in case_data
+            else ()
+        )
+        if tool_faults and agent.tool_adapter == "none":
+            raise SuiteError(
+                f"{where}.tool_faults: needs agent.tool_adapter (for example, claude_code)"
+            )
         if expect.max_model_calls is not None and faults:
             last_faulted_call = max(fault.on_call + fault.times - 1 for fault in faults)
             if expect.max_model_calls <= last_faulted_call:
@@ -502,7 +527,7 @@ def load_suite(text: str) -> Suite:
                     f"{where}.expect.max_model_calls: must allow a call after the last "
                     f"injected fault (call {last_faulted_call})"
                 )
-        cases.append(Case(case_id, question, repeats, expect, faults))
+        cases.append(Case(case_id, question, repeats, expect, faults, tool_faults))
 
     return Suite(agent, tuple(cases), security)
 
@@ -598,6 +623,76 @@ def parse_faults(value: object, where: str) -> tuple[Fault, ...]:
         )
 
     return tuple(faults)
+
+
+def parse_tool_faults(value: object, where: str) -> tuple[ToolFault, ...]:
+    """case.tool_faults: [{tool, kind, on_call, times?, message? | seconds?}, ...]"""
+    if not isinstance(value, list):
+        raise SuiteError(f"{where}: must be a list")
+
+    faults = []
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    for index, raw in enumerate(value):
+        item_where = f"{where}[{index}]"
+        if not isinstance(raw, dict):
+            raise SuiteError(f"{item_where}: must be a mapping")
+        if any(not isinstance(key, str) for key in raw):
+            raise SuiteError(f"{item_where}: keys must be strings")
+
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or kind not in TOOL_FAULT_KINDS:
+            raise SuiteError(
+                f"{item_where}.kind: must be one of {', '.join(TOOL_FAULT_KINDS)}"
+            )
+
+        specific_key = "message" if kind == "deny" else "seconds"
+        item = _mapping(
+            raw,
+            item_where,
+            {"tool", "kind", "on_call", "times", specific_key},
+            {"tool", "kind", "on_call", specific_key},
+        )
+        tool = _nonempty_string(item["tool"], f"{item_where}.tool")
+        on_call = _positive_int(item["on_call"], f"{item_where}.on_call")
+        times = _positive_int(item.get("times", 1), f"{item_where}.times")
+        message = None
+        seconds = None
+
+        if kind == "deny":
+            message = _nonempty_string(item["message"], f"{item_where}.message")
+            if len(message) > MAX_TOOL_FAULT_MESSAGE:
+                raise SuiteError(
+                    f"{item_where}.message: must be at most {MAX_TOOL_FAULT_MESSAGE} characters"
+                )
+        else:
+            seconds = _positive_number(item["seconds"], f"{item_where}.seconds")
+            if seconds > MAX_TOOL_DELAY_S:
+                raise SuiteError(
+                    f"{item_where}.seconds: must be at most {MAX_TOOL_DELAY_S:g}"
+                )
+
+        end_call = on_call + times - 1
+        for previous_start, previous_end in intervals.get(tool, []):
+            overlap = max(on_call, previous_start)
+            if overlap <= min(end_call, previous_end):
+                raise SuiteError(
+                    f"{item_where}: {tool} call {overlap} already has a fault"
+                )
+        intervals.setdefault(tool, []).append((on_call, end_call))
+        faults.append(ToolFault(tool, kind, on_call, times, message, seconds))
+
+    return tuple(faults)
+
+
+def tool_fault_for_call(faults: tuple[ToolFault, ...], tool: str, call_number: int) -> ToolFault | None:
+    """The fault planned for the call_number-th call of `tool`, if any."""
+    for fault in faults:
+        if (
+            fault.tool == tool
+            and fault.on_call <= call_number < fault.on_call + fault.times
+        ):
+            return fault
+    return None
 
 
 BAIT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")

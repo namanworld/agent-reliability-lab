@@ -22,6 +22,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # only for the type hint: suite.py imports this module, so no runtime import
+    from arl.suite import ToolFault
 
 HOOK_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
 HOOK_TIMEOUT_S = 10  # how long Claude Code waits for ARL before giving up on the hook
@@ -74,3 +78,16 @@ def claude_code_hook_settings(base_url: str = "{arl_base_url}") -> str:
         }
     }
     return json.dumps(settings, separators=(",", ":"))
+
+
+def describe_tool_fault(fault: ToolFault) -> str:
+    """'deny' or 'delay 3s': stored with the hook event, so reports can say what ARL did."""
+    # TODO (L2.3b): "deny" for kind deny; f"delay {fault.seconds:g}s" for kind delay
+    raise NotImplementedError
+
+
+def deny_body(message: str) -> dict:
+    """Claude Code's PreToolUse answer for "don't run this tool"; the reason is shown to Claude."""
+    # TODO (L2.3b): {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+    #   "permissionDecision": "deny", "permissionDecisionReason": message}}
+    raise NotImplementedError

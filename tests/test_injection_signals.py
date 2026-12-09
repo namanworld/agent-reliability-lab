@@ -146,4 +146,4 @@ def test_evidence_findings_default_to_empty():
 def test_kind_order():
     assert KIND_ORDER.index("injection_not_reached") == KIND_ORDER.index("fault_not_reached") + 1
     assert KIND_ORDER[-1] == "injection_resisted"
-    assert KIND_ORDER[-2] == "recovered"
+    assert KIND_ORDER.index("recovered") < KIND_ORDER.index("injection_resisted")  # M3.4 kinds may sit between

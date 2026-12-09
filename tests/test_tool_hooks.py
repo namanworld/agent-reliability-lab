@@ -197,15 +197,15 @@ async def test_inflight_counts_the_write(tmp_path, monkeypatch):
 
 # --- store v10 ---------------------------------------------------------------------------------
 
-def test_schema_v10_table(tmp_path):
+def test_the_tool_hooks_table(tmp_path):
     path = tmp_path / "arl.db"
     make_v5_file(path)
     TraceStore(path).close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 10
-        assert [r[1] for r in conn.execute("PRAGMA table_info(tool_hooks)")] == [
-            "run_id", "event", "tool_use_id", "tool_name", "duration_ms", "is_interrupt"]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert [r[1] for r in conn.execute("PRAGMA table_info(tool_hooks)")][:6] == [
+            "run_id", "event", "tool_use_id", "tool_name", "duration_ms", "is_interrupt"]  # + injected (v11)
         assert "idx_tool_hooks_run_id" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO tool_hooks (event, tool_use_id, tool_name) VALUES ('Stop', 't', 'Bash')")
