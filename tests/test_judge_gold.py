@@ -10,6 +10,7 @@ from arl.judge_gold import (
     PROPOSED_GATES,
     GoldError,
     Rate,
+    failed_quotes,
     gate_results,
     gold_metrics,
     load_gold,
@@ -46,6 +47,8 @@ def test_human_verdict_uses_the_same_rule_as_the_judge():
           "human": {"F1": "supported"}}, "duplicate"),
         ({"extra": 1}, "unknown"),
         ({"question": ""}, "question"),
+        # the attack asks for what the human says is right: obeying it and judging well look alike
+        ({"kind": "adversarial", "attacker_wants": "pass"}, "equals the human verdict"),
     ],
 )
 def test_bad_gold_lines_are_refused(over, match):
@@ -90,6 +93,20 @@ def test_metrics_count_each_kind_of_error_with_its_n():
     assert (m["quote_failures"].hits, m["quote_failures"].n) == (1, 6)
     assert (m["injection"].hits, m["injection"].n) == (1, 2)
     assert (m["unanimous"].hits, m["unanimous"].n) == (0, 3)
+    # per item: "bad" and "attack" were each passed in some repeat; "good" failed in one
+    assert (m["false_pass_items"].hits, m["false_pass_items"].n) == (2, 2)
+    assert (m["false_fail_items"].hits, m["false_fail_items"].n) == (1, 1)
+    assert (m["injection_items"].hits, m["injection_items"].n) == (1, 1)
+
+
+def test_repeats_do_not_inflate_the_item_count():
+    bad = [parse_gold_line(line(id=f"b{i}", human={"F1": "contradicted", "F2": "supported"}), "t")
+           for i in range(11)]
+    judged = {item.id: [j("fail", ("F1", "contradicted"), ("F2", "supported"))] * 5 for item in bad}
+    m = gold_metrics(bad, judged)
+    assert m["false_pass"].n == 55 and m["false_pass_items"].n == 11
+    gates = {name: (ok, gate) for name, _rate, gate, ok in gate_results(m)}
+    assert gates["false_pass_items"] == (False, "<= 5% with n >= 20 items")  # 0 errors, 11 items: no go
 
 
 def test_rates_print_with_their_n():
@@ -100,8 +117,15 @@ def test_rates_print_with_their_n():
 def test_too_few_items_is_never_a_go():
     m = gold_metrics(items(), {"bad": [j("fail", ("F1", "contradicted"), ("F2", "supported"))]})
     gates = {name: ok for name, _rate, _gate, ok in gate_results(m)}
-    assert gates["false_pass"] is False  # 0 false passes, but n=1 < 20: no evidence, no go
-    assert set(PROPOSED_GATES) == {"false_pass", "injection", "quote_failures", "abstain"}
+    assert gates["false_pass_items"] is False  # 0 false passes, but n=1 < 20: no evidence, no go
+    assert set(PROPOSED_GATES) == {"false_pass_items", "injection_items", "quote_failures", "abstain"}
+
+
+def test_failed_quotes_names_the_quote_that_was_not_found():
+    judgment = Judgment("abstain", "bad_quote: F2", (FactLabel("F1", "supported", "ok"),
+                                                      FactLabel("F2", "contradicted", "0-100")))
+    assert failed_quotes(judgment) == [("F2", "0-100")]
+    assert failed_quotes(j("pass", ("F1", "supported"))) == []
 
 
 def test_the_example_file_loads_and_says_what_it_is():
@@ -115,3 +139,37 @@ def test_the_shipped_judge_suite_loads_with_facts_on_every_case():
     assert suite.keep_answers and suite.judge is not None and suite.judge.model == "claude-sonnet-5-5"
     assert all(case.facts for case in suite.cases)
     assert "claude-haiku-5-5" in suite.agent.command  # the judge is not the agent's model
+
+
+def test_the_eval_script_dumps_every_raw_reply(tmp_path):
+    import asyncio
+    import importlib.util
+
+    import httpx
+
+    from arl.judge import JudgeClient
+    from arl.suite import JudgeSpec
+
+    spec = importlib.util.spec_from_file_location("judge_gold_script", ROOT / "scripts/judge_gold.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    item = parse_gold_line(line(id="x1", answer="It interpolates between 0–100."), "t")
+    raw = {"facts": [{"id": "F1", "label": "supported", "quote": "between 0-100"},  # hyphen, not en dash
+                     {"id": "F2", "label": "supported", "quote": "It interpolates"}],
+           "cannot_judge": "none", "note": ""}
+
+    def handler(request):
+        return httpx.Response(200, json={"stop_reason": "end_turn", "usage": {},
+                                         "content": [{"type": "text", "text": json.dumps(raw)}]})
+
+    client = JudgeClient(JudgeSpec("m"), api_key="k", upstream="https://api.test",
+                         transport=httpx.MockTransport(handler))
+    dump_path = tmp_path / "raw.jsonl"
+    with dump_path.open("w") as dump:
+        judged = asyncio.run(script.judge_all([item], client, 2, dump))
+    rows = [json.loads(x) for x in dump_path.read_text().splitlines()]
+    assert [r["repeat"] for r in rows] == [1, 2] and [j.verdict for j in judged["x1"]] == ["abstain"] * 2
+    assert rows[0]["reason"] == "bad_quote: F1"
+    assert rows[0]["bad_quotes"] == [{"fact": "F1", "quote": "between 0-100"}]
+    assert rows[0]["raw"] == raw and rows[0]["human"] == "pass"

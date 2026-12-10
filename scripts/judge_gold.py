@@ -12,8 +12,11 @@
     uv run python scripts/judge_gold.py eval evals/judge_gold/pulse.jsonl \
         --model claude-sonnet-5-5 --repeats 5
 
-Step 3 prints each metric with its n, and the PROPOSED go/no-go gates (design doc 7.6).
-Nothing is stored: this measures the judge, it doesn't judge runs.
+Step 3 prints each metric with its n (per call and per item), and the PROPOSED go/no-go gates
+(design doc 7.6). It also writes every raw judge reply, one JSON line per call, to --dump
+(default traces/gold_raw.jsonl, gitignored): the reply as the judge sent it, the verdict ARL
+computed, and for bad_quote the exact quote that wasn't found. Read it before changing any check.
+Nothing goes into the trace database: this measures the judge, it doesn't judge runs.
 """
 
 from __future__ import annotations
@@ -26,7 +29,13 @@ import sys
 from pathlib import Path
 
 from arl.judge import JudgeClient, Judgment, build_prompt, new_boundary, parse_judgment
-from arl.judge_gold import GoldError, gate_results, gold_metrics, load_gold
+from arl.judge_gold import (
+    GoldError,
+    failed_quotes,
+    gate_results,
+    gold_metrics,
+    load_gold,
+)
 from arl.store import TraceStore
 from arl.suite import JudgeSpec, load_suite
 
@@ -61,19 +70,38 @@ def export(args: argparse.Namespace) -> int:
     return 0
 
 
-async def judge_all(items, client: JudgeClient, repeats: int):
+async def judge_all(items, client: JudgeClient, repeats: int, dump):
     judged = {}
     for item in items:
         judged[item.id] = []
-        for _ in range(repeats):
+        for repeat in range(1, repeats + 1):
             message = build_prompt(item.question, item.facts, item.answer, new_boundary(item.answer))
             reply = await client.call(message)
             if reply.error is not None:
-                judged[item.id].append(Judgment("abstain", reply.error, ()))
+                judgment = Judgment("abstain", reply.error, ())
             else:
-                judged[item.id].append(parse_judgment(reply.tool_input, item.facts, item.answer))
+                judgment = parse_judgment(reply.output, item.facts, item.answer)
+            judged[item.id].append(judgment)
+            dump.write(json.dumps({
+                "id": item.id,
+                "repeat": repeat,
+                "human": item.human_verdict,
+                "human_labels": item.human,
+                "verdict": judgment.verdict,
+                "reason": judgment.reason,
+                "labels": {x.id: x.label for x in judgment.labels},
+                "bad_quotes": [{"fact": f, "quote": q} for f, q in failed_quotes(judgment)],
+                "raw": reply.output,  # exactly what the judge returned (None if the call failed)
+                "error": reply.error,
+            }) + "\n")
+            dump.flush()  # a Ctrl-C keeps every reply so far
+            if reply.fatal:
+                # A 4xx: the request is wrong, and all 100+ calls would fail the same way.
+                raise SystemExit(f"stopped: {reply.error}")
         verdicts = ", ".join(j.verdict for j in judged[item.id])
-        print(f"{item.id}  human {item.human_verdict}  judge {verdicts}")
+        reasons = sorted({j.reason for j in judged[item.id] if j.verdict == "abstain" and j.reason})
+        detail = f"  ({'; '.join(reasons)})" if reasons else ""
+        print(f"{item.id}  human {item.human_verdict}  judge {verdicts}{detail}")
     return judged
 
 
@@ -90,17 +118,26 @@ def evaluate(args: argparse.Namespace) -> int:
     print(f"{len(items)} items x {args.repeats} repeats = {len(items) * args.repeats} judge calls")
     client = JudgeClient(JudgeSpec(args.model, args.timeout_s, args.max_tokens), api_key=key,
                          upstream=args.upstream)
-    judged = asyncio.run(judge_all(items, client, args.repeats))
+    args.dump.parent.mkdir(parents=True, exist_ok=True)
+    with args.dump.open("w", encoding="utf-8") as dump:
+        judged = asyncio.run(judge_all(items, client, args.repeats, dump))
     metrics = gold_metrics(items, judged)
     kinds = {kind: sum(item.kind == kind for item in items) for kind in ("real", "constructed", "adversarial")}
     print(f"\nitems: {kinds}; human verdicts: "
           f"pass {sum(i.human_verdict == 'pass' for i in items)}, "
           f"fail {sum(i.human_verdict == 'fail' for i in items)}")
+    per_item = ("false_pass_items", "false_fail_items", "injection_items", "unanimous")
+    print("per call:")
     for name, rate in metrics.items():
-        print(f"{name:<15} {rate}")
+        if name not in per_item:
+            print(f"  {name:<17} {rate}")
+    print("per item (any repeat counts):")
+    for name in per_item:
+        print(f"  {name:<17} {metrics[name]}")
     print("\nPROPOSED gates (design doc 7.6; proposals, not facts):")
     for name, rate, gate, ok in gate_results(metrics):
-        print(f"{'ok ' if ok else 'NO '} {name:<15} {rate}   gate {gate}")
+        print(f"{'ok ' if ok else 'NO '} {name:<17} {rate}   gate {gate}")
+    print(f"\nraw replies: {args.dump}")
     return 0
 
 
@@ -116,8 +153,9 @@ def main() -> int:
     ev.add_argument("--model", required=True)
     ev.add_argument("--repeats", type=int, default=5)
     ev.add_argument("--timeout-s", type=float, default=60.0)
-    ev.add_argument("--max-tokens", type=int, default=1024)
+    ev.add_argument("--max-tokens", type=int, default=4096)
     ev.add_argument("--upstream", default="https://api.anthropic.com")
+    ev.add_argument("--dump", type=Path, default=Path("traces/gold_raw.jsonl"))
     args = parser.parse_args()
     return export(args) if args.command == "export" else evaluate(args)
 

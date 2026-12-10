@@ -449,8 +449,8 @@ ARL itself, when testing any agent:
 14. **Answers and the judge (M3.3, opt-in):** `keep_answers` stores the agent's answer, redacted and cut to
     64 KiB, and is refused in suites with a `security:` section (their answers may hold planted secrets
     that redaction can't see). The judge gets only the question, the facts and that stored answer,
-    fenced by a random marker and labelled as data; it answers through one forced tool, and code checks
-    every field and quote. Judge calls go straight to the API, not through the proxy.
+    fenced by a random marker and labelled as data; its reply is constrained to a JSON schema (structured
+    output, no tools), and code checks every field and quote. Judge calls go straight to the API, not through the proxy.
 15. **Reports:** every value is HTML-escaped, the page has a Content-Security-Policy, and the file is
     written to a temporary name and renamed, so a crash never leaves half a report.
 

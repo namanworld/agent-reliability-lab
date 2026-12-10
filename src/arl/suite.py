@@ -146,7 +146,7 @@ class JudgeSpec:
 
     model: str  # exact model id, pinned (a judgment is meaningless without knowing which judge)
     timeout_s: float = 60.0
-    max_tokens: int = 1024
+    max_tokens: int = 4096  # room for adaptive thinking (on by default on Sonnet 5.5) + the JSON
 
 
 @dataclass(frozen=True)
@@ -881,7 +881,7 @@ def parse_judge(value: object, keep_answers: bool) -> JudgeSpec:
     timeout_s = _positive_number(data.get("timeout_s", 60), "judge.timeout_s")
     if timeout_s > MAX_JUDGE_TIMEOUT_S:
         raise SuiteError(f"judge.timeout_s: at most {MAX_JUDGE_TIMEOUT_S:g}")
-    max_tokens = _positive_int(data.get("max_tokens", 1024), "judge.max_tokens")
+    max_tokens = _positive_int(data.get("max_tokens", 4096), "judge.max_tokens")
     if not keep_answers:
         raise SuiteError(
             "judge: needs keep_answers: true (the judge reads stored answers; "

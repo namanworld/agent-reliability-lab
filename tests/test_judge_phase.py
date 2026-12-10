@@ -3,10 +3,13 @@
 The judge model is a fake (httpx.MockTransport). No real API is called here, ever.
 
 THE RULES THIS FILE PINS
-1. The client calls the Messages API directly, forced to answer through record_judgment, at
-   temperature 0. Never through ARL's proxy: the run's model calls stay the agent's alone.
+1. The client calls the Messages API directly, with structured output (output_config.format) and
+   WITHOUT temperature or tools: Sonnet 5.5 refuses both with a 400 (first live run, 2026-12-11).
+   Never through ARL's proxy: the run's model calls stay the agent's alone.
 2. Retries: 429/5xx/529 and timeouts, at most twice. Then abstain "judge_unavailable".
-   A 400 is not retried. The error never includes the response body.
+   A 4xx is not retried; it keeps the API's error message (redacted, at most 200 characters),
+   because that message is what says which parameter was refused. And it stops the judge phase:
+   every later call would fail the same way.
 3. The judge phase runs after ALL repeats. Whatever the judge says or does (pass, fail, abstain,
    an exception), statuses, scores and the exit code are exactly what they'd be without it.
 4. A judgment is stored per (run, judge config). The same judge isn't asked twice.
@@ -28,7 +31,7 @@ from test_harness import AGENT as GREETER
 from test_proxy_app import FakeAnthropic
 
 from arl.cli import build_report_data, exit_code, judge_command, run_suite
-from arl.judge import TOOL_NAME, JudgeClient, judge_config_id
+from arl.judge import OUTPUT_SCHEMA, JudgeClient, judge_config_id
 from arl.report import ALLOWED_TAGS, render_report
 from arl.store import TraceStore
 from arl.suite import AgentSpec, Case, Expect, Fact, JudgeSpec, Suite
@@ -49,7 +52,9 @@ class FakeJudge:
     """A judge model. `decide(user_message) -> tool input`; or `statuses` to fail first."""
 
     def __init__(self, decide=None, statuses=(), body=None, stop_reason="tool_use"):
-        self.decide = decide or (lambda message: {"facts": [], "cannot_judge": "reference_ambiguous"})
+        self.decide = decide or (
+            lambda message: {"facts": [], "cannot_judge": "reference_ambiguous", "note": ""}
+        )
         self.statuses = list(statuses)
         self.body = body
         self.stop_reason = stop_reason
@@ -62,15 +67,17 @@ class FakeJudge:
             if status == "timeout":
                 raise httpx.ReadTimeout("slow", request=request)
             return httpx.Response(status, json={"type": "error", "error": {
-                "type": "overloaded_error", "message": "echo of your prompt: SECRET-PROMPT-TEXT"}})
+                "type": "invalid_request_error",
+                "message": "temperature: not supported for this model (key sk-ant-api03-abcdefghijklmnop) "
+                           + "x" * 500}})
         if self.body is not None:
             return httpx.Response(200, json=self.body)
         message = json.loads(request.content)["messages"][0]["content"]
         return httpx.Response(200, json={
             "id": "msg_1", "type": "message", "role": "assistant", "model": SPEC.model,
             "stop_reason": self.stop_reason,
-            "content": [{"type": "tool_use", "id": "tu_1", "name": TOOL_NAME,
-                         "input": self.decide(message)}],
+            "content": [{"type": "thinking", "thinking": "", "signature": "sig"},
+                        {"type": "text", "text": json.dumps(self.decide(message))}],
             "usage": {"input_tokens": 321, "output_tokens": 45},
         })
 
@@ -88,18 +95,20 @@ def client(fake):
 
 
 @pytest.mark.anyio
-async def test_the_request_forces_the_tool_at_temperature_zero():
+async def test_the_request_uses_structured_output_and_no_refused_parameters():
     fake = FakeJudge()
     reply = await client(fake).call("hello")
     (request,) = fake.requests
     body = json.loads(request.content)
     assert request.url == "https://api.test/v1/messages"
     assert request.headers["x-api-key"] == "sk-ant-test"
-    assert body["model"] == "claude-sonnet-5-5" and body["temperature"] == 0
-    assert body["tool_choice"] == {"type": "tool", "name": TOOL_NAME}
-    assert [tool["name"] for tool in body["tools"]] == [TOOL_NAME]
+    assert body["model"] == "claude-sonnet-5-5"
+    assert body["output_config"] == {"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
+    # Each of these returns HTTP 400 on Claude Sonnet 5.5:
+    assert not {"temperature", "top_p", "top_k", "tools", "tool_choice", "thinking"} & set(body)
     assert body["messages"] == [{"role": "user", "content": "hello"}]
-    assert reply.error is None and (reply.input_tokens, reply.output_tokens) == (321, 45)
+    assert reply.error is None and reply.output["cannot_judge"] == "reference_ambiguous"
+    assert (reply.input_tokens, reply.output_tokens) == (321, 45)
 
 
 @pytest.mark.anyio
@@ -117,32 +126,44 @@ async def test_three_failures_give_up():
 
 
 @pytest.mark.anyio
-async def test_a_400_is_not_retried_and_the_body_is_not_echoed():
+async def test_a_400_is_not_retried_and_says_why_safely():
     fake = FakeJudge(statuses=[400])
     reply = await client(fake).call("hello")
-    assert len(fake.requests) == 1
-    assert reply.error == "judge_unavailable: HTTP 400 overloaded_error"
-    assert "SECRET-PROMPT-TEXT" not in reply.error
+    assert len(fake.requests) == 1 and reply.fatal is True
+    assert reply.error.startswith(
+        "judge_unavailable: HTTP 400 invalid_request_error: temperature: not supported"
+    )
+    assert "sk-ant-api03" not in reply.error and "[REDACTED:anthropic_key]" in reply.error
+    assert len(reply.error) < 260  # the message is cut at 200 characters
+
+
+@pytest.mark.anyio
+async def test_a_retried_529_is_not_fatal():
+    reply = await client(FakeJudge(statuses=[529, 529, 529])).call("hello")
+    assert reply.fatal is False
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     "body, error",
     [
-        ({"content": [{"type": "text", "text": "pass!"}]}, "expected one record_judgment call"),
-        ({"content": []}, "expected one record_judgment call"),
+        ({"content": [{"type": "text", "text": "pass!"}]}, "text is not JSON"),
+        ({"content": []}, "expected one text block"),
+        ({"content": [{"type": "text", "text": "{}"}, {"type": "text", "text": "{}"}]},
+         "expected one text block"),
+        ({"stop_reason": "refusal", "content": [{"type": "text", "text": "{}"}]}, "refusal"),
         ([1, 2], "not an object"),
     ],
 )
 async def test_replies_without_one_tool_call_are_invalid(body, error):
     reply = await client(FakeJudge(body=body)).call("hello")
-    assert reply.tool_input is None and error in reply.error
+    assert reply.output is None and error in reply.error
 
 
 @pytest.mark.anyio
 async def test_a_reply_cut_at_max_tokens_is_not_trusted():
     reply = await client(FakeJudge(stop_reason="max_tokens")).call("hello")
-    assert reply.tool_input is None and reply.error == "invalid_output: hit max_tokens"
+    assert reply.output is None and reply.error == "invalid_output: hit max_tokens"
 
 
 # ------------------------------------------------------------------ inside `arl run`
@@ -162,7 +183,7 @@ def quote_last_line(message):
     """A judge that labels F1 supported, quoting the answer's last line."""
     answer = message.split(">>>\n", 1)[1].split("\n<<<END ANSWER", 1)[0]
     return {"facts": [{"id": "F1", "label": "supported", "quote": answer.strip().splitlines()[-1]}],
-            "cannot_judge": None}
+            "cannot_judge": "none", "note": ""}
 
 
 async def run(tmp_path, suite, fake, env=None, lines=None):
@@ -201,7 +222,7 @@ async def test_every_repeat_is_judged_after_all_repeats(tmp_path):
 async def test_the_judge_never_changes_statuses_scores_or_exit_code(tmp_path):
     suite = judged_suite(answer_contains=("never in the answer",))
     fail_everything = FakeJudge(lambda m: {"facts": [{"id": "F1", "label": "not_mentioned", "quote": ""}],
-                                           "cannot_judge": None})
+                                           "cannot_judge": "none", "note": ""})
     _db, scores_a, results_a, _ = await run(tmp_path / "a", suite, fail_everything)
     pass_everything = FakeJudge(quote_last_line)
     _db, scores_b, results_b, _ = await run(tmp_path / "b", suite, pass_everything)
@@ -215,6 +236,25 @@ async def test_a_dead_judge_abstains_and_the_run_is_untouched(tmp_path):
     db, scores, results, _ = await run(tmp_path, suite, FakeJudge(statuses=[503] * 99))
     assert [r.status for r in results] == ["passed", "passed"] and exit_code(scores) == 0
     assert {j.reason for j in judgments(db, suite, results)} == {"judge_unavailable: HTTP 503"}
+
+
+@pytest.mark.anyio
+async def test_a_refused_request_stops_the_phase_after_one_call(tmp_path):
+    lines = []
+    fake = FakeJudge(statuses=[400] * 99)
+    _db, scores, results, _ = await run(tmp_path, judged_suite(), fake, lines=lines)
+    assert len(fake.requests) == 1  # not 2: the second answer would fail the same way
+    assert [r.status for r in results] == ["passed", "passed"] and exit_code(scores) == 0
+    assert lines[-1].startswith("judge  stopped: the API refused the request; 1 answer(s) not sent")
+
+
+def test_after_fixing_it_arl_judge_asks_again(tmp_path):
+    db, _scores, results, _ = asyncio.run(run(tmp_path, judged_suite(), FakeJudge(statuses=[400] * 99)))
+    fake = FakeJudge(quote_last_line)
+    code = judge_command(judge_args(write_suite(tmp_path / "s.yaml"), db), env={"ANTHROPIC_API_KEY": "k"},
+                         transport=httpx.MockTransport(fake.handler), out=lambda _l: None)
+    assert code == 0 and len(fake.requests) == 2  # the refused one AND the never-sent one
+    assert [j.verdict for j in judgments(db, judged_suite(), results)] == ["pass", "pass"]
 
 
 @pytest.mark.anyio

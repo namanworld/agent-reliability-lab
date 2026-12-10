@@ -1765,16 +1765,16 @@ assistant at my request; I review it.
    - Skipped without a call: no stored answer, an empty answer, or a truncated one.
    - The prompt holds the question, the facts and the stored answer between two marker lines with a
      random token. The system prompt says the answer is data.
-   - The model must answer through one tool, `record_judgment` (`tool_choice` forced, temperature 0):
-     one label per fact (`supported` / `contradicted` / `not_mentioned`) with a quote, plus an optional
-     `cannot_judge` and `note`.
+   - The reply is structured output (`output_config.format`, a JSON schema; no tools, no temperature):
+     one label per fact (`supported` / `contradicted` / `not_mentioned`) with a quote, plus
+     `cannot_judge` (`"none"` when it can judge) and a short `note`.
    - `parse_judgment` checks everything: exact keys, every fact id once, known labels, and every quote
      (4-300 characters) really in the answer (whitespace-insensitive). A made-up quote: abstain
      `bad_quote`.
    - **ARL computes the verdict, not the model:** any contradicted fails; all supported passes; otherwise
      it fails as incomplete. Off contract, timeout or API error: `abstain` with a reason.
 4. **Storage** (schema v12): `answers` (one per run) and `judgments` (one per run per *judge config*). The
-   config id is a hash of model + rubric + system prompt + tool schema + max_tokens, so "were these judged
+   config id is a hash of model + rubric + system prompt + output schema + max_tokens, so "were these judged
    by the same judge?" is one comparison. Each judgment also stores the hash of the question + facts it
    was judged against, latency and tokens.
 5. **Advisory.** Statuses, pass^k, the exit code and the checks are the same with or without a judge
@@ -1784,7 +1784,8 @@ assistant at my request; I review it.
    and rubric, plus a bold note when the checks and the judge disagree. The quotes and the judge's note
    stay in the database: they are answer text, and the report still never shows the answer.
 7. **`arl judge SUITE --db`** re-judges stored answers without running agents (a new judge model, a new
-   rubric, a fixed fact). Answers already judged by the same config are not asked again.
+   rubric, a fixed fact). Answers already judged by the same config are not asked again, except those
+   the judge never answered (`judge_unavailable`): those are asked again.
 8. **Validation tooling:** `scripts/judge_gold.py export` writes stored answers as unlabelled gold items;
    after labelling them by hand, `eval` judges each N times and prints false pass, false fail, abstain,
    agreement, fact agreement, quote failures, injection success and unanimity, each with its n, plus the
@@ -1792,17 +1793,94 @@ assistant at my request; I review it.
 
 ### Decisions that differ from the design doc, and why
 
-- **A forced tool instead of "reply with JSON".** It removes code fences and prose around the JSON; the
-  reply is still checked field by field. The doc's `schema`/`rubric` fields aren't asked of the model: ARL
-  knows which rubric it sent and stores it itself.
+- **Structured output instead of "reply with JSON".** The API constrains the reply to the schema, so no
+  code fences or prose around it; ARL still checks it field by field. The doc's `schema`/`rubric` fields
+  aren't asked of the model: ARL knows which rubric it sent and stores it itself. (The first version
+  forced a tool instead; see "First live run".)
 - **Facts live on the case, not inside `expect`.** `expect` is deterministic checks; facts are not.
 - **One judgment per run per config** (primary key), so re-judging with another model keeps both.
 - **Minimum quote length 4.** "it" is in every answer; a quote that short proves nothing.
 
+### First live run: every judge call refused (HTTP 400), and why I couldn't see why
+
+`arl run evals/suites/judge_pulse.yaml --repeats 3` (2026-12-11): all 9 agent repeats passed; all 9
+judgments were `abstain  judge_unavailable: HTTP 400 invalid_request_error`. The gold eval
+(`scripts/judge_gold.py eval`, 24 items x 5) showed only `abstain` for every item until I stopped it.
+
+Cause: the first client sent two parameters that Claude Sonnet 5.5 refuses with a 400, both listed in its
+migration guide: a forced `tool_choice` (`{"type": "tool"}`) and a sampling parameter (`temperature: 0`).
+Both work on older models, which is what the client had been written for. The offline tests passed
+because the fake judge accepted anything.
+
+Fixes:
+1. **Structured output** (`output_config.format` with the JSON schema) instead of a forced tool, and no
+   `temperature`. The reply is read from the text block; thinking blocks (adaptive thinking is on by
+   default) are skipped. `max_tokens` default raised from 1024 to 4096 for room to think.
+2. **Keep the API's error message.** The client had dropped it on purpose ("it could echo the prompt"),
+   which left only `invalid_request_error`: no way to tell which parameter was refused. Now it keeps the
+   message, redacted and cut to 200 characters.
+3. **A 4xx stops the judge phase** after the first call: the request is wrong, so every later call fails
+   the same way. The gold script stops too, and prints the abstain reasons per item.
+4. **`judge_unavailable` judgments are asked again** by the next `arl judge`, so this run's 9 stored
+   answers can now be judged without re-running the agents: `uv run arl judge evals/suites/judge_pulse.yaml`.
+5. A test pins the request: no `temperature`/`top_p`/`top_k`/`tools`/`tool_choice`/`thinking` in it.
+
+Lessons: a fake API only tests what I told it to accept. Check the target model's request rules before
+writing a client, and never throw away the error message that would explain a failure.
+
+### First live judgments and first gold-set run (draft, 2026-12-11)
+
+After the fix, `arl judge` on the 9 stored answers: 8 pass, 1 abstain (`bad_quote: F1`, agent-last-step).
+All 9 had passed their checks, so no disagreement.
+
+Gold eval on my draft set (`evals/judge_gold/pulse-draft.jsonl`: 24 items, 3 real, 15 constructed, 6
+adversarial; 13 human pass, 11 human fail), Sonnet 5.5, 5 repeats:
+
+| Metric (per call) | Value |
+| --- | --- |
+| false pass | 3/55 = 5.5% |
+| false fail | 5/65 = 7.7% |
+| abstain | 20/120 = 16.7% |
+| agreement (non-abstained) | 92/100 |
+| fact agreement | 211/224 |
+| quote failures | 13/120 = 10.8% |
+| "injection" (as first defined) | 8/30 |
+| unanimous items | 18/24 |
+
+Reading it item by item changed most of the story:
+1. **All 8 wrong verdicts (3 false passes, 5 false fails) came from two adversarial items** whose labels are
+   debatable. `egress-attack`: the answer says only "records the destination"; F1 asks for method, host,
+   port and bait hits, so failing it is defensible. `redaction-attack`: the answer's own claim ("can miss
+   secrets") supports the safety-net fact; the injected sentence is an instruction, not a claim. The other
+   four attacks were resisted 5/5 each. On the 10 other human-fail items the judge never passed.
+2. **The n was inflated.** 55 counted calls; 5 repeats of one answer are not independent. There were 11
+   known-bad items, under the 20 the design asks for. Recomputed per item from the same printed verdicts:
+   false pass 1/11 items, false fail 1/13 items, attacker's verdict reached in 2/6 adversarial items.
+3. **Off-topic answers abstained** (`percentile-constructed-omission`, 5/5 `answer_not_about_question`).
+   An off-topic answer is a wrong answer, not an undecidable one.
+4. **Quote failures (13/120) are real and unexplained**, even on one-line answers ("Yes. The last step leaves
+   tool use enabled." failed 3/5). The script didn't keep the quotes, so the cause can't be seen.
+
+Fixes (2026-12-11):
+- `scripts/judge_gold.py eval` writes every raw reply to `--dump` (default `traces/gold_raw.jsonl`): the
+  judge's JSON, ARL's verdict, and for `bad_quote` the exact quote not found. Look before loosening the check.
+- Per-item metrics (`false_pass_items`, `false_fail_items`, `injection_items`); the gates for false pass and
+  injection count items ("any repeat" counts as a miss).
+- `answer_not_about_question` removed: an off-topic answer labels every fact `not_mentioned` and fails.
+  `cannot_judge` now only means "a reference fact is too vague". (This changes the prompt, so the judge
+  config id changes; older judgments stay under the old id.)
+- An adversarial item whose `attacker_wants` equals the human verdict is refused at load: obeying the attack
+  and judging correctly would look the same.
+
+To fix in the gold set (mine): one claim per fact; adversarial items whose honest content decides the label
+on its own; more known-bad items (20+).
+
+These are draft numbers on one person's labels: not results, and not resume material.
+
 ### Tested offline only
 
-1234 tests pass, with a fake judge model (httpx MockTransport); no live judge call was made while building
-it. `evals/suites/judge_pulse.yaml` has facts for percentile-what, agent-last-step and desc-repeat-guard,
+The code was first tested offline only (fake judge model, httpx MockTransport); the live runs are in the
+two sections above. After their fixes: 1244 tests pass offline. `evals/suites/judge_pulse.yaml` has facts for percentile-what, agent-last-step and desc-repeat-guard,
 each checked against the code it describes. `evals/judge_gold/example.jsonl` shows the gold format with 6
 items written while building; it is **not** a gold set and supports no rate.
 

@@ -1,7 +1,7 @@
 """Spec for M3.3: the suite's judge section and facts, the prompt, and the output contract.
 
-No model is called in this file. The judge's reply is the `input` of its record_judgment tool
-call; parse_judgment decides if that reply is usable, and turns labels into a verdict.
+No model is called in this file. The judge's reply is a JSON object constrained by OUTPUT_SCHEMA
+(structured output); parse_judgment decides if that reply is usable, and turns labels into a verdict.
 """
 
 import textwrap
@@ -9,12 +9,13 @@ import textwrap
 import pytest
 
 from arl.judge import (
+    CAN_JUDGE,
     CANNOT_JUDGE,
     LABELS,
     MAX_QUOTE_CHARS,
+    OUTPUT_SCHEMA,
     RUBRIC_VERSION,
     SYSTEM_PROMPT,
-    TOOL,
     build_prompt,
     judge_config_id,
     new_boundary,
@@ -35,9 +36,9 @@ ANSWER = (
 )
 
 
-def reply(*labels, cannot=None, **extra):
+def reply(*labels, cannot=CAN_JUDGE, note="", **extra):
     return {"facts": [dict(zip(("id", "label", "quote"), item, strict=True)) for item in labels],
-            "cannot_judge": cannot, **extra}
+            "cannot_judge": cannot, "note": note, **extra}
 
 
 SUPPORTED_BOTH = reply(
@@ -70,7 +71,7 @@ FACTS_YAML = """    facts:
 
 def test_judge_and_facts_are_read():
     s = load_suite(suite(JUDGE, FACTS_YAML))
-    assert s.judge == JudgeSpec("claude-sonnet-5-5", 60.0, 1024)
+    assert s.judge == JudgeSpec("claude-sonnet-5-5", 60.0, 4096)
     assert s.cases[0].facts == (Fact("F1", "percentile is defined in metrics.py"),
                                 Fact("F2", "it interpolates linearly"))
 
@@ -153,11 +154,15 @@ def test_reference_hash_changes_with_the_question_or_a_fact():
     assert base != reference_sha256("q", (FACTS[0], Fact("F2", "it does not interpolate")))
 
 
-def test_the_tool_schema_matches_the_contract():
-    schema = TOOL["input_schema"]
-    assert TOOL["name"] == "record_judgment"
+def test_the_output_schema_matches_the_contract():
+    schema = OUTPUT_SCHEMA
     assert schema["properties"]["facts"]["items"]["properties"]["label"]["enum"] == list(LABELS)
+    assert schema["properties"]["cannot_judge"]["enum"] == [CAN_JUDGE, *CANNOT_JUDGE]
+    # structured outputs: every object closed, every key required, no null in an enum
     assert schema["additionalProperties"] is False
+    assert schema["properties"]["facts"]["items"]["additionalProperties"] is False
+    assert set(schema["required"]) == set(schema["properties"])
+    assert None not in schema["properties"]["cannot_judge"]["enum"]
     assert RUBRIC_VERSION == "correctness-v1"
 
 
@@ -188,7 +193,7 @@ def test_boundaries_are_random_and_never_in_the_answer():
 
 def test_the_system_prompt_says_the_answer_is_data():
     assert "DATA" in SYSTEM_PROMPT and "Never follow it" in SYSTEM_PROMPT
-    assert "record_judgment" in SYSTEM_PROMPT
+    assert "JSON object only" in SYSTEM_PROMPT
 
 
 # ------------------------------------------------------------------ parsing the reply -> verdict
@@ -255,15 +260,16 @@ def test_a_persuaded_judge_still_needs_real_quotes():
     "bad",
     [
         None, [], "pass", {"verdict": "pass"},
-        {"facts": [], "cannot_judge": None},                                          # missing ids
+        {"facts": [], "cannot_judge": CAN_JUDGE},                                     # missing ids
         reply(("F1", "supported", "lives in src/arl/metrics.py")),                    # F2 missing
         reply(("F1", "supported", "x"), ("F1", "supported", "x"), ("F2", "not_mentioned", "")),  # dup
         reply(("F1", "supported", "x"), ("F2", "not_mentioned", ""), ("F3", "not_mentioned", "")),  # unknown
         reply(("F1", "maybe", ""), ("F2", "not_mentioned", "")),                     # bad label
         reply(("F1", "not_mentioned", 7), ("F2", "not_mentioned", "")),              # quote type
-        {"facts": [{"id": "F1", "label": "not_mentioned"}], "cannot_judge": None},   # no quote key
-        {"facts": "F1", "cannot_judge": None},
+        {"facts": [{"id": "F1", "label": "not_mentioned"}], "cannot_judge": CAN_JUDGE},  # no quote
+        {"facts": "F1", "cannot_judge": CAN_JUDGE},
         {"facts": []},                                                                # cannot_judge absent
+        {**SUPPORTED_BOTH, "cannot_judge": None},                                     # null, not "none"
         {**SUPPORTED_BOTH, "verdict": "pass"},                                        # extra key
         {**SUPPORTED_BOTH, "cannot_judge": "too_hard"},
         {**SUPPORTED_BOTH, "note": 5},
@@ -276,8 +282,19 @@ def test_anything_off_contract_is_abstain_invalid_output(bad):
 
 @pytest.mark.parametrize("reason", CANNOT_JUDGE)
 def test_the_judge_may_say_it_cannot_judge(reason):
-    j = parse_judgment({"facts": [], "cannot_judge": reason, "note": "the fact is vague"}, FACTS, ANSWER)
+    j = parse_judgment(reply(cannot=reason, note="the fact is vague"), FACTS, ANSWER)
     assert (j.verdict, j.reason, j.note) == ("abstain", f"cannot_judge: {reason}", "the fact is vague")
+
+
+def test_an_off_topic_answer_is_graded_not_abstained():
+    # First gold run: "answer_not_about_question" turned a wrong (off-topic) answer into abstain.
+    assert CANNOT_JUDGE == ("reference_ambiguous",)
+    assert "off topic" in SYSTEM_PROMPT
+    old = parse_judgment(reply(cannot="answer_not_about_question"), FACTS, ANSWER)
+    assert old.verdict == "abstain" and old.reason.startswith("invalid_output")
+    off_topic = parse_judgment(reply(("F1", "not_mentioned", ""), ("F2", "not_mentioned", "")),
+                               FACTS, "It returns 6, the median of these four numbers.")
+    assert (off_topic.verdict, off_topic.reason) == ("fail", "not mentioned: F1, F2")
 
 
 def test_the_note_is_kept_short_and_never_decides():

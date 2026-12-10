@@ -987,6 +987,9 @@ class TraceStore:
         return [_stored_answer(row) for row in rows]
 
     def add_judgment(self, judgment: StoredJudgment) -> None:
+        """One row per (run, judge config): a second judgment by the same judge replaces the
+        first. judge_runs only does that for "judge_unavailable" rows, so an outage or a bad
+        request can be retried without the old abstain blocking it."""
         labels = json.dumps(
             [{"id": x.id, "label": x.label, "quote": x.quote} for x in judgment.labels]
         )
@@ -997,7 +1000,7 @@ class TraceStore:
             )
             self._conn.execute(
                 """
-                INSERT INTO judgments (
+                INSERT OR REPLACE INTO judgments (
                     run_id, judge_config_id, case_id, judge_model, rubric_version,
                     reference_sha256, verdict, reason, labels_json, note, latency_ms,
                     input_tokens, output_tokens, created_at
