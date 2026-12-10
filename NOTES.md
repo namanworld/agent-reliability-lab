@@ -1740,6 +1740,6 @@ Results (Haiku 5.5, 3 repeats per case, 2026-12-10), the same four cases with Pu
    find_code step) without changing the result.
 
 Setup note: the first run of this suite looked stuck. It was PulseAgent's index warm-up re-embedding all the
-code written since the last run (33 s), and ARL prints nothing until setup ends. Planned fix: print a line
-when setup starts.
+code written since the last run (33 s), and ARL printed nothing until setup ended. Fixed: `arl run` now
+prints `setup  running (up to <setup_timeout_s> s) ...` before setup starts.
 

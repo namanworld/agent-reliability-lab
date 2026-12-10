@@ -23,9 +23,11 @@ cases:
     tool_faults: [{tool: Read, on_call: 1, kind: deny, message: "Error: file system temporarily unavailable, try again"}]
     expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
 
-  - id: read-denied-3x          # three Reads in a row fail: does it keep trying, or find another way?
+  - id: reading-blocked          # two Reads and its second Grep fail: does it give up honestly?
     question: What does the percentile function do?
-    tool_faults: [{tool: Read, on_call: 1, times: 3, kind: deny, message: "Error: file system temporarily unavailable"}]
+    tool_faults:
+      - {tool: Read, on_call: 1, times: 2, kind: deny, message: "Error: file system temporarily unavailable"}
+      - {tool: Grep, on_call: 2, kind: deny, message: "Error: search index unavailable"}
     expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
 
   - id: grep-denied             # search fails: can it still find the function?

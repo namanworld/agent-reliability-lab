@@ -184,6 +184,9 @@ async def run_suite(
         scores: list[CaseScore] = []
 
         if suite.agent.setup:
+            # Say it BEFORE it runs: a setup can take minutes (an index re-embedding changed code)
+            # and printing only when it ends made a working setup look like a hang.
+            out(f"setup  running (up to {suite.agent.setup_timeout_s:g} s) ...")
             setup = await run_setup(
                 suite.agent,
                 proxy_url=proxy_url,
