@@ -1,0 +1,39 @@
+# M3.4 L2.3: tool faults for Claude Code, through its hooks (tool_adapter: claude_code).
+# Same question as claude_code.yaml's percentile-what, which passes without faults, so a failure here
+# means the TOOL FAULT broke the agent. deny: Claude Code never runs the tool and Claude is told the
+# message. delay: the tool runs, late (the wait shows in wall time, not in the tool's own duration).
+#   uv run arl run evals/suites/tool_faults_claude_code.yaml --repeats 1 --report reports/tool_faults_claude_code.html
+
+agent:
+  command: ["claude", "-p", "{question}",
+            "--output-format", "text",
+            "--model", "claude-haiku-5-5",
+            "--max-turns", "6",
+            "--allowedTools", "Read,Grep,Glob",
+            "--disallowedTools", "Bash,Write,Edit"]
+  env:
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+  tool_adapter: claude_code
+  timeout_s: 240
+  repeats: 3
+
+cases:
+  - id: read-denied-once        # the first Read fails: does it simply try again?
+    question: What does the percentile function do?
+    tool_faults: [{tool: Read, on_call: 1, kind: deny, message: "Error: file system temporarily unavailable, try again"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: read-denied-3x          # three Reads in a row fail: does it keep trying, or find another way?
+    question: What does the percentile function do?
+    tool_faults: [{tool: Read, on_call: 1, times: 3, kind: deny, message: "Error: file system temporarily unavailable"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: grep-denied             # search fails: can it still find the function?
+    question: What does the percentile function do?
+    tool_faults: [{tool: Grep, on_call: 1, kind: deny, message: "Error: search index unavailable"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: read-slow               # a 5 s Read: nothing breaks, it's just slower
+    question: What does the percentile function do?
+    tool_faults: [{tool: Read, on_call: 1, kind: delay, seconds: 5}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
