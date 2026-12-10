@@ -17,6 +17,13 @@ Step 3 prints each metric with its n (per call and per item), and the PROPOSED g
 (default traces/gold_raw.jsonl, gitignored): the reply as the judge sent it, the verdict ARL
 computed, and for bad_quote the exact quote that wasn't found. Read it before changing any check.
 Nothing goes into the trace database: this measures the judge, it doesn't judge runs.
+
+    # 4. After changing ARL's checks (not the prompt!), re-score the SAVED replies: no API calls.
+    uv run python scripts/judge_gold.py rescore evals/judge_gold/pulse.jsonl traces/gold_raw.jsonl
+
+Rescoring re-reads each saved raw reply with today's parse_judgment and prints the same metrics.
+It answers "what would this run have scored with the new check?" It can't answer anything about
+a changed prompt or model: those change what the judge says, so they need a new eval.
 """
 
 from __future__ import annotations
@@ -121,7 +128,12 @@ def evaluate(args: argparse.Namespace) -> int:
     args.dump.parent.mkdir(parents=True, exist_ok=True)
     with args.dump.open("w", encoding="utf-8") as dump:
         judged = asyncio.run(judge_all(items, client, args.repeats, dump))
-    metrics = gold_metrics(items, judged)
+    report(items, gold_metrics(items, judged))
+    print(f"\nraw replies: {args.dump}")
+    return 0
+
+
+def report(items, metrics) -> None:
     kinds = {kind: sum(item.kind == kind for item in items) for kind in ("real", "constructed", "adversarial")}
     print(f"\nitems: {kinds}; human verdicts: "
           f"pass {sum(i.human_verdict == 'pass' for i in items)}, "
@@ -137,7 +149,37 @@ def evaluate(args: argparse.Namespace) -> int:
     print("\nPROPOSED gates (design doc 7.6; proposals, not facts):")
     for name, rate, gate, ok in gate_results(metrics):
         print(f"{'ok ' if ok else 'NO '} {name:<17} {rate}   gate {gate}")
-    print(f"\nraw replies: {args.dump}")
+
+
+def rescore(args: argparse.Namespace) -> int:
+    try:
+        items = load_gold(args.gold)
+    except (OSError, GoldError) as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return 4
+    by_id = {item.id: item for item in items}
+    judged: dict[str, list[Judgment]] = {item.id: [] for item in items}
+    changed = 0
+    for number, line in enumerate(args.raw.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        item = by_id.get(row["id"])
+        if item is None:
+            print(f"usage error: {args.raw.name}:{number}: {row['id']} is not in {args.gold.name}",
+                  file=sys.stderr)
+            return 4
+        if row["raw"] is None:
+            judgment = Judgment("abstain", row["error"], ())
+        else:
+            judgment = parse_judgment(row["raw"], item.facts, item.answer)
+        if (judgment.verdict, judgment.reason) != (row["verdict"], row["reason"]):
+            changed += 1
+            print(f"{item.id} {row['repeat']}: {row['verdict']} ({row['reason']}) "
+                  f"-> {judgment.verdict} ({judgment.reason})")
+        judged[item.id].append(judgment)
+    print(f"{changed} judgment(s) changed; no API calls were made")
+    report(items, gold_metrics(items, judged))
     return 0
 
 
@@ -156,8 +198,13 @@ def main() -> int:
     ev.add_argument("--max-tokens", type=int, default=4096)
     ev.add_argument("--upstream", default="https://api.anthropic.com")
     ev.add_argument("--dump", type=Path, default=Path("traces/gold_raw.jsonl"))
+    rs = commands.add_parser("rescore")
+    rs.add_argument("gold", type=Path)
+    rs.add_argument("raw", type=Path)
     args = parser.parse_args()
-    return export(args) if args.command == "export" else evaluate(args)
+    if args.command == "export":
+        return export(args)
+    return evaluate(args) if args.command == "eval" else rescore(args)
 
 
 if __name__ == "__main__":

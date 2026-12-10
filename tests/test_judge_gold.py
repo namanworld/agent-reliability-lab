@@ -173,3 +173,30 @@ def test_the_eval_script_dumps_every_raw_reply(tmp_path):
     assert rows[0]["reason"] == "bad_quote: F1"
     assert rows[0]["bad_quotes"] == [{"fact": "F1", "quote": "between 0-100"}]
     assert rows[0]["raw"] == raw and rows[0]["human"] == "pass"
+
+
+def test_rescore_rereads_saved_replies_without_calling_the_api(tmp_path, capsys):
+    import argparse
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("judge_gold_script2", ROOT / "scripts/judge_gold.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+
+    gold = tmp_path / "gold.jsonl"
+    gold.write_text(line(id="x1", answer="It sorts. It interpolates.") + "\n")
+    raw = {"facts": [{"id": "F1", "label": "supported", "quote": "It sorts.}],"},
+                     {"id": "F2", "label": "supported", "quote": "It interpolates."}],
+           "cannot_judge": "none", "note": ""}
+    rows = [{"id": "x1", "repeat": 1, "verdict": "abstain", "reason": "bad_quote: F1", "raw": raw,
+             "error": None},
+            {"id": "x1", "repeat": 2, "verdict": "abstain", "reason": "judge_unavailable: timeout",
+             "raw": None, "error": "judge_unavailable: timeout"}]
+    dump = tmp_path / "raw.jsonl"
+    dump.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    assert script.rescore(argparse.Namespace(gold=gold, raw=dump)) == 0
+    out = capsys.readouterr().out
+    assert "x1 1: abstain (bad_quote: F1) -> pass (None)" in out
+    assert "1 judgment(s) changed; no API calls were made" in out
+    assert "false_fail_items  0/1" in out  # human pass; repeats: pass + abstain

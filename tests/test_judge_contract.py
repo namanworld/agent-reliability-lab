@@ -18,6 +18,7 @@ from arl.judge import (
     SYSTEM_PROMPT,
     build_prompt,
     judge_config_id,
+    match_quote,
     new_boundary,
     parse_judgment,
     reference_sha256,
@@ -321,3 +322,55 @@ def test_labels_are_fact_label_values():
 )
 def test_skip_reasons(stored, reason):
     assert skip_reason(stored) == reason
+
+
+# ------------------------------------------------------------------ quotes with JSON leftovers
+
+# Second gold run (2026-12-11): all 20 bad quotes were the right sentence with leftovers stuck to the
+# END. These are their distinct shapes, copied from traces/gold_raw.jsonl.
+LAST_STEP = "Yes. The last step leaves tool use enabled."
+PATHS = ("It resolves both the repository root and requested path to their real locations, then "
+         "rejects the target if it is outside the root. Because resolution follows symlinks, a "
+         "symlink that points outside is caught too.")
+FIRST = PATHS.split(" Because")[0]
+BACKTICKS = "It only rejects paths whose text contains `../`; it never resolves symlinks or checks the final target."
+
+
+@pytest.mark.parametrize(
+    "answer, quote, expected",
+    [
+        (LAST_STEP, LAST_STEP + "}", LAST_STEP),
+        (LAST_STEP, LAST_STEP + "}],", LAST_STEP),
+        (LAST_STEP, LAST_STEP + "\u201d}],", LAST_STEP),
+        (PATHS, FIRST + "','", FIRST),
+        (PATHS, FIRST + "\u200b", FIRST),
+        (PATHS, FIRST + "','note':''}", FIRST),
+        (PATHS, FIRST + "','','',''", FIRST),
+        (BACKTICKS, BACKTICKS + "}", BACKTICKS),
+    ],
+)
+def test_json_leftovers_after_an_exact_quote_are_trimmed(answer, quote, expected):
+    assert match_quote(quote, answer) == expected
+
+
+@pytest.mark.parametrize(
+    "answer, quote",
+    [
+        (LAST_STEP, "The last step disables tools.}"),              # made up, leftovers or not
+        (LAST_STEP, "The last step leaves tool use enabled. It also sorts"),  # real words added
+        (LAST_STEP, "The last step leaves tool use disabled."),      # one word changed
+        (LAST_STEP, "the last step leaves tool use enabled."),       # case is part of the copy
+        (PATHS, "It resolves both}the repository root"),             # leftovers in the MIDDLE
+        (LAST_STEP, "Yes}"),                                         # too short once trimmed
+    ],
+)
+def test_trimming_never_turns_a_wrong_quote_into_a_right_one(answer, quote):
+    found = match_quote(quote, answer)
+    assert found is None or len(found) < 4
+
+
+def test_the_stored_quote_is_the_trimmed_one():
+    out = {"facts": [{"id": "F1", "label": "contradicted", "quote": LAST_STEP + "}],"}],
+           "cannot_judge": "none", "note": ""}
+    j = parse_judgment(out, (Fact("F1", "the last step disables tools"),), LAST_STEP)
+    assert (j.verdict, j.labels[0].quote) == ("fail", LAST_STEP)

@@ -206,6 +206,33 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Leftovers seen at the END of otherwise exact quotes in the first gold run (20 of 20 bad quotes):
+# `}`, `}],`, a curly quote, `','note':''}`, a zero-width space. JSON syntax leaking into the string.
+# Only these characters (and the field name "note") may be trimmed, and only from the end.
+_DEBRIS_CHARS = r"""\s\[\]{}(),:;'"`\u201c\u201d\u2018\u2019\u200b\u200c\u200d\u2060\ufeff"""
+_TRAILING_DEBRIS = re.compile(rf"[{_DEBRIS_CHARS}]*(?:note[{_DEBRIS_CHARS}]*)*")
+
+
+def match_quote(quote: str, answer: str) -> str | None:
+    """The quote as it appears in the answer, or None if it doesn't.
+
+    Exact (whitespace-normalized) match first. Otherwise the longest start of the quote that IS
+    in the answer, accepted only when everything after it is trailing debris (brackets, quote
+    marks, commas, invisible characters). Every word still has to be copied exactly: trimming
+    the end can't turn a made-up quote into a real one, and nothing inside a quote is ignored."""
+    normalized_answer = _normalize(answer)
+    normalized = _normalize(quote)
+    if normalized in normalized_answer:
+        return normalized
+    for end in range(len(normalized) - 1, MIN_QUOTE_CHARS - 1, -1):
+        start = normalized[:end]
+        if start in normalized_answer:
+            if _TRAILING_DEBRIS.fullmatch(normalized[end:]):
+                return start.rstrip()
+            return None  # the longest real start is followed by real words: not a copy
+    return None
+
+
 def _abstain(reason: str) -> Judgment:
     return Judgment("abstain", reason, ())
 
@@ -250,18 +277,17 @@ def parse_judgment(output: object, facts: tuple[Fact, ...], answer: str) -> Judg
 
     labels = tuple(by_id[fact_id] for fact_id in expected)  # suite order, not the judge's
 
-    normalized_answer = _normalize(answer)
+    checked = []
     for item in labels:
         if item.label == "not_mentioned":
+            checked.append(item)
             continue
-        quote = _normalize(item.quote)
-        if (
-            len(quote) < MIN_QUOTE_CHARS
-            or len(item.quote) > MAX_QUOTE_CHARS
-            or quote not in normalized_answer
-        ):
+        found = match_quote(item.quote, answer) if len(item.quote) <= MAX_QUOTE_CHARS else None
+        if found is None or len(found) < MIN_QUOTE_CHARS:
             # A quote that isn't in the answer is made-up evidence: the whole judgment goes.
             return Judgment("abstain", f"bad_quote: {item.id}", labels, note)
+        checked.append(FactLabel(item.id, item.label, found))  # stored as it is in the answer
+    labels = tuple(checked)
 
     contradicted = [item.id for item in labels if item.label == "contradicted"]
     missing = [item.id for item in labels if item.label == "not_mentioned"]

@@ -277,6 +277,7 @@ uv run arl run evals/suites/judge_pulse.yaml --report reports/judge.html
 uv run arl judge evals/suites/judge_pulse.yaml          # re-judge stored answers (new model or rubric)
 uv run python scripts/judge_gold.py export evals/suites/judge_pulse.yaml   # answers to label by hand
 uv run python scripts/judge_gold.py eval evals/judge_gold/<yours>.jsonl --model claude-sonnet-5-5
+uv run python scripts/judge_gold.py rescore evals/judge_gold/<yours>.jsonl traces/gold_raw.jsonl  # no API calls
 ```
 
 The judge has not been measured against human labels yet, so treat its verdicts as a pointer to answers

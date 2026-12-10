@@ -1877,6 +1877,25 @@ on its own; more known-bad items (20+).
 
 These are draft numbers on one person's labels: not results, and not resume material.
 
+**Second gold run, with the raw replies saved (same day).** Per item: false pass 1/11, false fail 1/13,
+attacker's verdict reached 2/6, unanimous 21/24; per call: quote failures 20/120, abstain 24/120.
+`percentile-constructed-omission` now fails 5/5 as labelled (the off-topic fix).
+
+The dump explained every one of the 20 quote failures: **the quote was the right sentence, copied
+exactly, with JSON leftovers stuck to its end**: `}`, `}],`, a curly closing quote, `','note':''}`, a
+zero-width space (U+200B). Leftovers in the reply's text, not made-up evidence.
+
+Fix: `match_quote` keeps the exact match, and otherwise takes the longest start of the quote that IS in
+the answer, accepting it only when the rest is trailing debris: brackets, commas, colons, quote marks,
+invisible characters, and the field name `note`. Nothing in the middle of a quote is ignored, case still
+counts, and a quote with real words after the copied part is still `bad_quote`. The stored quote is the
+trimmed one, as it appears in the answer. Ignoring all punctuation would have been the wrong fix: it would
+also accept quotes the answer never contained in that form.
+
+`scripts/judge_gold.py rescore GOLD RAW` re-reads saved replies with the current checks (no API calls),
+so a change to ARL's checks can be measured on the same replies. Changing the prompt or the model still
+needs a new eval.
+
 ### Tested offline only
 
 The code was first tested offline only (fake judge model, httpx MockTransport); the live runs are in the
