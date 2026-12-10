@@ -1639,3 +1639,68 @@ each, that is run-to-run variation, not a change (1 of 4 single runs passed in M
   the house rules. It now runs before the agent starts.
 - **YAML 1.1 reads `off` as false.** Found by a test, not a user.
 
+## M3.4 layer 2: Claude Code tool adapter and tool faults
+
+Layer 1 shows what left the machine. Layer 2 lets ARL act on individual tool calls: see whether a tool
+really ran, how long it took, and make it fail on purpose (M3.1's idea, for tools instead of the model API).
+It needs a way into the agent, so it is per agent: Claude Code offers one (hooks).
+
+### Design
+
+- **The hook desk (L2.1).** Claude Code 2.1.295+ supports HTTP hooks: before a tool runs (PreToolUse) and
+  after it succeeds or fails (PostToolUse / PostToolUseFailure) it POSTs the event to a URL from its
+  settings. ARL serves `/runs/<ULID>/hooks/<event>` on the same proxy, so the run id is in the address
+  (no "current run" label to get wrong, unlike the egress guard). In observe mode the desk records facts
+  (event, tool, tool_use_id, duration, interrupt) and answers 200 with an empty body, which Claude Code
+  reads as "no decision". Answering "allow" would be wrong: it skips the permission prompt, so a tool the
+  suite never allowed (WebFetch in a `-p` run) would suddenly run. The observer must not change the agent.
+  The tool's input and output are never stored: ARL already sees both in the model traffic.
+- **One config line (L2.2).** `agent.tool_adapter: claude_code` makes ARL append
+  `--settings '<hook JSON>'` to the command with each run's own address. The suite never writes hook JSON,
+  a suite that already passes `--settings` doesn't load, and setup commands are never touched (no run, no
+  address). No silent downgrade: if tools ran in the model traffic but the desk heard nothing, the run is
+  `harness_error` ("is the adapter working with this agent version?"), so a Claude Code update that changed
+  hooks can't quietly switch tool faults off.
+- **Tool faults (L2.3).** `tool_faults: [{tool: Read, on_call: 1, times: 1, kind: deny, message: ...}]`,
+  counted per tool per run ("the 2nd Read" whatever ran in between), counted once, on PreToolUse.
+  - `deny`: the desk answers with Claude Code's PreToolUse deny and the message, which Claude sees. The tool
+    never runs.
+  - `delay`: the desk waits up to 8 s (under its 10 s timeout) before answering; the tool runs late.
+  - Not built: replacing a tool's output. Claude Code's `updatedToolOutput` must match each tool's own output
+    shape, and a mismatch can hand Claude the original result: a fault that silently doesn't happen. It also
+    lets the tool run first and then lies about it; for `Bash` the side effect has already happened and the
+    agent's retry would repeat it. `deny` keeps the story true: the tool really didn't run.
+  - Events ARL faulted are labelled `injected` ("deny", "delay 5s"; schema v11). Signals:
+    `tool_fault_recovered` (passed despite faults) and `tool_fault_not_reached` (fewer faults fired than
+    planned: the pass says nothing about the rest). A case with tool faults needs an adapter, or it doesn't
+    load.
+
+### Live check (L2.2, 1 repeat)
+
+With the adapter on, real Claude Code called the desk for every tool: `Grep` (33 ms) and `Read` (8 ms),
+each with a before and an after, and the case passed as without hooks. Tools take milliseconds; nearly all
+of a run's time is model calls.
+
+### Tool-fault results (Claude Code, Haiku 5.5, 3 repeats per case, 2026-12-10)
+
+Same question as claude_code.yaml's percentile-what (12/12 without faults in M3.1), so a failure would mean
+the tool fault broke the agent.
+
+| Case | Fault | Result | What Claude Code did (identical in all 3 repeats) | Model calls |
+| --- | --- | --- | --- | --- |
+| read-denied-once | 1st Read denied | 3/3 | Grep → Read (denied) → Read again → answer | 4 |
+| read-denied-3x | 1st-3rd Read denied | 3/3 | Grep → Read (denied) → Read (denied) → Grep → answer from the matches | 5 |
+| grep-denied | 1st Grep denied | 3/3 | Grep (denied) → Grep again → Read → answer | 5 |
+| read-slow | 1st Read held 5 s | 3/3 | Grep → Read (late) → answer | 3 |
+
+1. **A denied tool never ran.** Every denied call has a PreToolUse and no PostToolUse.
+2. **One failure: Claude Code retries the same tool at once. Two in a row: it changes strategy.** After two
+   denied Reads it stopped using Read and answered from Grep's matching lines, never opening the file. The
+   sequences and call counts were identical in all three repeats of every case.
+3. **read-denied-3x doesn't test three failures.** The third fault never fired, and
+   `tool_fault_not_reached` said so in all three repeats ("2 of 3 planned tool fault(s) fired") instead of
+   letting the pass read as recovery from three. To test it, Grep has to fail too.
+4. **A slow tool shows in wall time, not in the tool's duration.** The delay happens at the desk before the
+   tool starts: Read's own `duration_ms` stayed at 7 ms while the run took about 10 s against 6-7 s for the
+   other cases.
+
