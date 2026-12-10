@@ -1,0 +1,67 @@
+# M3.3: the LLM judge, in shadow mode, on PulseAgent's three code questions.
+#
+#   uv run arl run evals/suites/judge_pulse.yaml --report traces/judge_pulse.html
+#   uv run arl judge evals/suites/judge_pulse.yaml        # re-judge stored answers, no agent runs
+#
+# Same three code cases and checks as pulse_arl.yaml, with the agent on Haiku, plus:
+# - keep_answers: each repeat's answer is stored (redacted, up to 64 KiB) in traces/arl.db.
+# - judge: after all repeats, the judge labels every fact per answer: supported / contradicted /
+#   not_mentioned, with a quote. ARL computes pass/fail/abstain from the labels.
+#   ADVISORY: the judge never changes a status or the exit code.
+# - The agent runs on Haiku; the judge is a different, larger model (design doc 5.3). Same
+#   family, so self-preference can't be ruled out: measure it on the gold set.
+#
+# Every fact below was checked against the code it describes (commit after 408ab25):
+#   percentile-what   src/arl/metrics.py, percentile()
+#   agent-last-step   src/pulse/agent.py, run(): last_step, LAST_STEP_NOTE, tool_choice none
+#   desc-repeat-guard src/pulse/agent.py, run(): seen_calls, REPEAT_NOTE
+# Facts are what a CORRECT answer must say, not every true detail: an answer that leaves out a
+# fact fails as incomplete. Keep them few and checkable by a human in seconds.
+
+keep_answers: true
+
+judge:
+  model: claude-sonnet-5-5
+  timeout_s: 60
+
+agent:
+  command: ["uv", "run", "python", "scripts/ask.py", "--quiet", "--model", "claude-haiku-5-5", "{question}"]
+  timeout_s: 180
+  repeats: 3
+
+cases:
+  - id: percentile-what
+    question: What does the percentile function do?
+    expect:
+      answer_contains: [metrics.py, interpolat]
+      must_call: [read_file]
+      max_model_calls: 6
+    facts:
+      - id: F1
+        text: The function is defined in metrics.py (src/arl/metrics.py).
+      - id: F2
+        text: It returns the p-th percentile of a list of values, with p between 0 and 100, after sorting the values.
+      - id: F3
+        text: When the percentile falls between two sorted values, it interpolates linearly between those two values.
+
+  - id: agent-last-step
+    question: In this repository's code, what does the agent loop do differently on its last allowed step?
+    expect:
+      answer_contains: [tool_choice]
+      max_model_calls: 6
+    facts:
+      - id: F1
+        text: On the last allowed step the request sets tool_choice to "none", so the model cannot call tools.
+      - id: F2
+        text: It adds a note to the end of the conversation telling the model the step budget is reached and to answer now without tools.
+
+  - id: desc-repeat-guard
+    question: How does the agent react when the model makes the exact same tool call twice? Name the file.
+    expect:
+      answer_contains: [agent.py]
+      max_model_calls: 6
+    facts:
+      - id: F1
+        text: The behaviour is in agent.py (src/pulse/agent.py).
+      - id: F2
+        text: The repeated call still runs, and a note is appended to its result saying the exact call was already made and to try a different query or path, or answer.

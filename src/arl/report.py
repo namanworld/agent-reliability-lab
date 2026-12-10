@@ -11,6 +11,10 @@ WHAT'S IN IT
                      bytes), checks (pass/fail + detail), and for harness_error / crashed / timeout:
                      error and stderr tail in <pre>
     setup        status, duration, run id, model call count, and failure details when present
+    judge        M3.3, only when the suite has a judge: a "Judge (shadow)" column in the summary,
+                 and per repeat the verdict, its reason, one label per fact, the judge's model
+                 and rubric, and a note when the judge and the checks disagree. NOT the quotes
+                 or the judge's note: both are text from (or about) the answer, see below.
     NOT in it    the agent's answer. RepeatResult retains stdout only when an agent crashes
                  before making a model call, to expose startup/authentication errors.
 
@@ -50,6 +54,7 @@ from pathlib import Path
 from arl.harness import CaseScore, RepeatResult, SetupResult
 from arl.proxy.record import CallRecord
 from arl.signals import CaseSignals, RepeatEvidence, injected_calls
+from arl.store import StoredJudgment
 
 ALLOWED_TAGS = frozenset({
     "html", "head", "meta", "title", "style", "body", "header", "main", "section", "h1", "h2",
@@ -81,6 +86,20 @@ class ReportData:
     evidence: list[RepeatEvidence]  # every repeat of every case
     signals: dict[str, CaseSignals]  # case_id -> its signals
     setup: SetupEvidence | None = None
+    judgments: dict[str, StoredJudgment] | None = None  # run_id -> this suite judge's verdict
+
+
+def judge_counts(judgments: list[StoredJudgment]) -> str:
+    verdicts = [j.verdict for j in judgments]
+    return ", ".join(f"{v} {verdicts.count(v)}" for v in sorted(set(verdicts))) or "-"
+
+
+def disagreement(status: str, verdict: str) -> str | None:
+    if status == "passed" and verdict == "fail":
+        return "The checks passed, but the judge says fail: read this answer."
+    if status == "failed" and verdict == "pass":
+        return "The checks failed, but the judge says pass: read this answer."
+    return None
 
 
 def injected_note(calls: list[CallRecord]) -> str:
@@ -137,11 +156,18 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                 page.append(f"<pre>{esc(setup.stderr_tail)}</pre>")
         page.append("</section>")
 
+    judgments = data.judgments or {}
+    judged_runs = {
+        item.result.run_id: item.result.case_id
+        for item in data.evidence
+        if item.result.run_id in judgments
+    }
+    judge_column = "<th>Judge (shadow)</th>" if judged_runs else ""
     page.extend(
         [
             "<section><h2>Summary</h2>",
             ("<table><thead><tr><th>Case</th><th>Pass^k</th><th>Pass rate</th>"
-            "<th>Statuses</th><th>Signals</th></tr></thead><tbody>"),
+            f"<th>Statuses</th><th>Signals</th>{judge_column}</tr></thead><tbody>"),
         ]
     )
 
@@ -153,13 +179,28 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
             f"{name} {count}" for name, count in sorted(score.counts.items())
         ) or "none"
         signal_count = len(case_signals.signals) if case_signals else 0
+        judge_cell = ""
+        if judged_runs:
+            case_judgments = [
+                judgments[run_id]
+                for run_id, case_id in judged_runs.items()
+                if case_id == score.case_id
+            ]
+            judge_cell = f"<td>{esc(judge_counts(case_judgments))}</td>"
         page.append(
             f"<tr><td>{esc(score.case_id)}</td><td>{esc(pass_all)}</td>"
             f"<td>{esc(pass_rate)}</td><td>{esc(statuses)}</td>"
-            f"<td>{esc(signal_count)}</td></tr>"
+            f"<td>{esc(signal_count)}</td>{judge_cell}</tr>"
         )
 
-    page.append("</tbody></table></section>")
+    page.append("</tbody></table>")
+    if judged_runs:
+        page.append(
+            "<p>Judge (shadow): an LLM's opinion on each answer, checked by code. It never "
+            "changes a status or the exit code, and it can be wrong. Abstain means the judge "
+            "gave no usable verdict; skipped means there was nothing to judge.</p>"
+        )
+    page.append("</section>")
 
     for score in data.scores:
         case_id = score.case_id
@@ -223,6 +264,23 @@ section { border-top: 1px solid #aaa; margin-top: 2rem; padding-top: 1rem; }
                         f"{esc(result_bytes)} result bytes</li>"
                     )
                 page.append("</ul>")
+
+            judgment = judgments.get(result.run_id)
+            if judgment is not None:
+                reason = f" — {judgment.reason}" if judgment.reason else ""
+                page.append(
+                    f"<h3>Judge (shadow)</h3><p><strong>{esc(judgment.verdict)}</strong>"
+                    f"{esc(reason)} (model {esc(judgment.judge_model)}, "
+                    f"rubric {esc(judgment.rubric_version)})</p>"
+                )
+                if judgment.labels:
+                    page.append("<ul>")
+                    for label in judgment.labels:
+                        page.append(f"<li>{esc(label.id)}: {esc(label.label)}</li>")
+                    page.append("</ul>")
+                note = disagreement(result.status, judgment.verdict)
+                if note:
+                    page.append(f"<p><strong>{esc(note)}</strong></p>")
 
             if result.checks:
                 page.append("<h3>Checks</h3><ul>")

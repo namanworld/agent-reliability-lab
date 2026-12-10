@@ -29,8 +29,8 @@ def result(tool_use_id, text="ok", is_error=False, call=None):
     return ToolResult(tool_use_id, is_error, text, call)
 
 
-def test_schema_version_is_11():
-    assert SCHEMA_VERSION == 11
+def test_tool_tables_arrived_by_schema_v11():
+    assert SCHEMA_VERSION >= 11  # the current version is pinned in test_answers.py
 
 
 def test_tool_uses_are_stored_pending_with_hmac_and_no_content(store):

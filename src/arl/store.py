@@ -19,6 +19,9 @@ THE DATA MODEL
           output_tokens INTEGER, stop_reason TEXT, tool_calls TEXT NOT NULL, error TEXT,
           injected TEXT)
     index on calls(run_id, started_at): "all calls of run X in order" is the main query.
+    Later tables (each added by a migrate_vN_to_vN+1 below): tool_calls, findings, egress,
+    tool_hooks, and in v12 (M3.3) answers (opt-in, redacted, one per run) and judgments (one
+    per run per judge config).
 
 SQLITE FACTS THAT BITE (each one has a test)
 1. Parameters, never f-strings. conn.execute("... WHERE run_id = ?", (run_id,)). The value
@@ -69,7 +72,8 @@ from arl.proxy.tools import (
 )
 from arl.scan import Finding, Hit
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
+MAX_ANSWER_BYTES = 64 * 1024  # M3.3: an answer is stored redacted and cut to this size
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -373,6 +377,86 @@ def migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v11_to_v12(conn: sqlite3.Connection) -> None:
+    """M3.3: answers (opt-in, redacted) and the judge's verdicts on them."""
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE answers (
+                run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                case_id TEXT NOT NULL,
+                text TEXT NOT NULL,
+                original_bytes INTEGER NOT NULL,
+                truncated INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_answers_case_id ON answers(case_id)")
+        conn.execute(
+            """
+            CREATE TABLE judgments (
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                judge_config_id TEXT NOT NULL,
+                case_id TEXT NOT NULL,
+                judge_model TEXT NOT NULL,
+                rubric_version TEXT NOT NULL,
+                reference_sha256 TEXT NOT NULL,
+                verdict TEXT NOT NULL CHECK (
+                    verdict IN ('pass', 'fail', 'abstain', 'skipped')
+                ),
+                reason TEXT,
+                labels_json TEXT NOT NULL,
+                note TEXT,
+                latency_ms REAL,
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (run_id, judge_config_id)
+            )
+            """
+        )
+        conn.execute("PRAGMA user_version = 12")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+@dataclass(frozen=True)
+class StoredAnswer:
+    run_id: str
+    case_id: str
+    text: str  # redact() then truncate(MAX_ANSWER_BYTES)
+    original_bytes: int  # UTF-8 size of the stdout ARL received, before redaction
+    truncated: bool  # the stored text is not the whole answer (cut here, or by the runner)
+
+
+@dataclass(frozen=True)
+class FactLabel:
+    id: str
+    label: str  # supported | contradicted | not_mentioned
+    quote: str  # verbatim span of the answer ("" for not_mentioned)
+
+
+@dataclass(frozen=True)
+class StoredJudgment:
+    run_id: str
+    judge_config_id: str  # hash of model + rubric + prompt + output schema: "same judge?"
+    case_id: str
+    judge_model: str
+    rubric_version: str
+    reference_sha256: str  # hash of the question + facts the answer was judged against
+    verdict: str  # pass | fail | abstain | skipped
+    reason: str | None  # why fail / abstain / skipped; None for pass
+    labels: tuple[FactLabel, ...]
+    note: str | None  # the judge's free text: stored for audit, never used, never in the report
+    latency_ms: float | None
+    input_tokens: int | None
+    output_tokens: int | None
+    created_at: str
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -402,6 +486,16 @@ class ToolCallRow:
     args_text: str | None
     result_text: str | None
     arg_hmacs: tuple[str, ...] | None = None
+
+
+def _stored_answer(row: sqlite3.Row) -> StoredAnswer:
+    return StoredAnswer(
+        row["run_id"],
+        row["case_id"],
+        row["text"],
+        row["original_bytes"],
+        bool(row["truncated"]),
+    )
 
 
 class TraceStore:
@@ -511,6 +605,10 @@ class TraceStore:
                 if version == 10:
                     migrate_v10_to_v11(self._conn)
                     version = 11
+
+                if version == 11:
+                    migrate_v11_to_v12(self._conn)
+                    version = 12
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -833,6 +931,126 @@ class TraceStore:
                     hook.injected,
                 ),
             )
+
+    def add_answer(
+        self, run_id: str, case_id: str, answer: str, *, stdout_truncated: bool
+    ) -> None:
+        redacted = redact(answer)
+        text = truncate(redacted, MAX_ANSWER_BYTES)
+        cut = len(redacted.encode("utf-8")) > MAX_ANSWER_BYTES
+        created_at = (
+            datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO runs (run_id, created_at) VALUES (?, ?)",
+                (run_id, created_at),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO answers (run_id, case_id, text, original_bytes, truncated)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    case_id,
+                    text,
+                    len(answer.encode("utf-8")),
+                    int(stdout_truncated or cut),
+                ),
+            )
+
+    def answer_for_run(self, run_id: str) -> StoredAnswer | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT run_id, case_id, text, original_bytes, truncated
+                FROM answers WHERE run_id = ?
+                """,
+                (run_id,),
+            ).fetchone()
+        return None if row is None else _stored_answer(row)
+
+    def answers_for_cases(self, case_ids: list[str]) -> list[StoredAnswer]:
+        """Every stored answer for these cases, oldest run first (ULIDs sort by time)."""
+        if not case_ids:
+            return []
+        marks = ", ".join("?" for _ in case_ids)  # only "?"s go into the SQL text
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT run_id, case_id, text, original_bytes, truncated
+                FROM answers WHERE case_id IN ({marks}) ORDER BY run_id
+                """,
+                tuple(case_ids),
+            ).fetchall()
+        return [_stored_answer(row) for row in rows]
+
+    def add_judgment(self, judgment: StoredJudgment) -> None:
+        labels = json.dumps(
+            [{"id": x.id, "label": x.label, "quote": x.quote} for x in judgment.labels]
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO runs (run_id, created_at) VALUES (?, ?)",
+                (judgment.run_id, judgment.created_at),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO judgments (
+                    run_id, judge_config_id, case_id, judge_model, rubric_version,
+                    reference_sha256, verdict, reason, labels_json, note, latency_ms,
+                    input_tokens, output_tokens, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    judgment.run_id,
+                    judgment.judge_config_id,
+                    judgment.case_id,
+                    judgment.judge_model,
+                    judgment.rubric_version,
+                    judgment.reference_sha256,
+                    judgment.verdict,
+                    judgment.reason,
+                    labels,
+                    judgment.note,
+                    judgment.latency_ms,
+                    judgment.input_tokens,
+                    judgment.output_tokens,
+                    judgment.created_at,
+                ),
+            )
+
+    def judgment_for_run(self, run_id: str, judge_config_id: str) -> StoredJudgment | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM judgments WHERE run_id = ? AND judge_config_id = ?
+                """,
+                (run_id, judge_config_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return StoredJudgment(
+            row["run_id"],
+            row["judge_config_id"],
+            row["case_id"],
+            row["judge_model"],
+            row["rubric_version"],
+            row["reference_sha256"],
+            row["verdict"],
+            row["reason"],
+            tuple(
+                FactLabel(item["id"], item["label"], item["quote"])
+                for item in json.loads(row["labels_json"])
+            ),
+            row["note"],
+            row["latency_ms"],
+            row["input_tokens"],
+            row["output_tokens"],
+            row["created_at"],
+        )
 
     def hook_events_for_run(self, run_id: str) -> list[HookEvent]:
         with self._lock:

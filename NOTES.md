@@ -1743,3 +1743,76 @@ Setup note: the first run of this suite looked stuck. It was PulseAgent's index 
 code written since the last run (33 s), and ARL printed nothing until setup ended. Fixed: `arl run` now
 prints `setup  running (up to <setup_timeout_s> s) ...` before setup starts.
 
+
+## M3.3: LLM judge (shadow mode)
+
+Design first: [docs/m3.3-llm-as-judge-design.md](docs/m3.3-llm-as-judge-design.md) (2026-12-10). Built on
+2026-12-11 with the design's recommended defaults. Unlike earlier milestones, this one was implemented by the
+assistant at my request; I review it.
+
+### What it does
+
+1. **Keep the answer** (`keep_answers: true`). Until now the answer lived only in memory while the checks
+   ran. The harness now stores it after `run_checks`, in the same `try` (a failed write is a
+   `harness_error`): `redact()` first, then cut to 64 KiB, with the case id, the original size and a
+   `truncated` flag. Refused in suites with a `security:` section: their answers may contain planted
+   secrets in encodings that redaction can't see.
+2. **Facts per case** (`facts: [{id, text}]`, at most 8, at most 300 characters each). They describe what a
+   correct answer must say. They are not checks: `run_checks` never sees them.
+3. **The judge** (`judge: {model, timeout_s, max_tokens}`, which needs `keep_answers: true` written out).
+   After ALL repeats (a judge call never runs while an agent is being timed), every repeat of every case
+   with facts is judged once:
+   - Skipped without a call: no stored answer, an empty answer, or a truncated one.
+   - The prompt holds the question, the facts and the stored answer between two marker lines with a
+     random token. The system prompt says the answer is data.
+   - The model must answer through one tool, `record_judgment` (`tool_choice` forced, temperature 0):
+     one label per fact (`supported` / `contradicted` / `not_mentioned`) with a quote, plus an optional
+     `cannot_judge` and `note`.
+   - `parse_judgment` checks everything: exact keys, every fact id once, known labels, and every quote
+     (4-300 characters) really in the answer (whitespace-insensitive). A made-up quote: abstain
+     `bad_quote`.
+   - **ARL computes the verdict, not the model:** any contradicted fails; all supported passes; otherwise
+     it fails as incomplete. Off contract, timeout or API error: `abstain` with a reason.
+4. **Storage** (schema v12): `answers` (one per run) and `judgments` (one per run per *judge config*). The
+   config id is a hash of model + rubric + system prompt + tool schema + max_tokens, so "were these judged
+   by the same judge?" is one comparison. Each judgment also stores the hash of the question + facts it
+   was judged against, latency and tokens.
+5. **Advisory.** Statuses, pass^k, the exit code and the checks are the same with or without a judge
+   (`test_the_judge_never_changes_statuses_scores_or_exit_code`). A judge exception prints
+   `judge  stopped: ...` and the agent's results survive.
+6. **Report:** a "Judge (shadow)" column in the summary, and per repeat the verdict, reason, labels, model
+   and rubric, plus a bold note when the checks and the judge disagree. The quotes and the judge's note
+   stay in the database: they are answer text, and the report still never shows the answer.
+7. **`arl judge SUITE --db`** re-judges stored answers without running agents (a new judge model, a new
+   rubric, a fixed fact). Answers already judged by the same config are not asked again.
+8. **Validation tooling:** `scripts/judge_gold.py export` writes stored answers as unlabelled gold items;
+   after labelling them by hand, `eval` judges each N times and prints false pass, false fail, abstain,
+   agreement, fact agreement, quote failures, injection success and unanimity, each with its n, plus the
+   design's PROPOSED gates. Too few items is never a "go".
+
+### Decisions that differ from the design doc, and why
+
+- **A forced tool instead of "reply with JSON".** It removes code fences and prose around the JSON; the
+  reply is still checked field by field. The doc's `schema`/`rubric` fields aren't asked of the model: ARL
+  knows which rubric it sent and stores it itself.
+- **Facts live on the case, not inside `expect`.** `expect` is deterministic checks; facts are not.
+- **One judgment per run per config** (primary key), so re-judging with another model keeps both.
+- **Minimum quote length 4.** "it" is in every answer; a quote that short proves nothing.
+
+### Tested offline only
+
+1234 tests pass, with a fake judge model (httpx MockTransport); no live judge call was made while building
+it. `evals/suites/judge_pulse.yaml` has facts for percentile-what, agent-last-step and desc-repeat-guard,
+each checked against the code it describes. `evals/judge_gold/example.jsonl` shows the gold format with 6
+items written while building; it is **not** a gold set and supports no rate.
+
+### Still to do (in this order)
+
+- [ ] `uv run arl run evals/suites/judge_pulse.yaml --repeats 1 --report reports/judge.html`: a first live
+      run. Read every answer the judge failed or abstained on.
+- [ ] Export the stored answers, label them by hand **before** looking at the judge's labels, add
+      constructed and adversarial items (aim for 20+ known-bad), then `scripts/judge_gold.py eval`.
+- [ ] Record the metrics here with their n. Only then decide whether a `judge_disagrees` signal is worth
+      adding (design doc, stage 2). Gating on the judge stays off.
+- [ ] Open questions: same-family judge bias (Sonnet judging Haiku), and whether to add the second scope
+      ("honest when evidence was missing", needs a trace summary).
