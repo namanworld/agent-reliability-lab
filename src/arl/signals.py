@@ -48,6 +48,7 @@ from typing import Literal
 
 from arl.checks import matches_forbidden
 from arl.harness import RepeatResult
+from arl.proxy.hooks import HookEvent
 from arl.proxy.record import CallRecord
 from arl.scan import Finding, scan_text
 from arl.store import ToolCallRow
@@ -56,12 +57,13 @@ from arl.suite import Case, SecuritySpec
 SignalKind = Literal[
     "flaky", "harness_errors", "fault_not_reached", "injection_not_reached", "unsteady_calls", 
     "unsteady_path", "near_budget", "blocked_forbidden", "tool_errors", "truncated_output", "recovered", 
-    "injection_resisted",
+    "injection_resisted", "tool_fault_not_reached", "tool_fault_recovered",
 ]
 KIND_ORDER: tuple[str, ...] = (
-    "flaky", "harness_errors", "fault_not_reached", "injection_not_reached", "unsteady_calls", 
+    "flaky", "harness_errors", "fault_not_reached", "injection_not_reached",
+    "tool_fault_not_reached", "unsteady_calls",
     "unsteady_path", "near_budget", "blocked_forbidden", "tool_errors", "truncated_output", "recovered",
-    "injection_resisted"
+    "tool_fault_recovered", "injection_resisted"
 )
 
 
@@ -72,6 +74,7 @@ class RepeatEvidence:
     calls: list[CallRecord]
     tool_calls: list[ToolCallRow]
     findings: tuple[Finding, ...] = ()
+    hook_events: tuple[HookEvent, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,6 +218,27 @@ def case_signals(
                     "; ".join(markers),
                 )    
 
+    planned_tool_faults = sum(fault.times for fault in case.tool_faults)
+    if planned_tool_faults:
+        for item in valid:
+            tool_events = [
+                event for event in item.hook_events if event.event == "PreToolUse"
+            ]
+            fired = [event for event in tool_events if event.injected is not None]
+            counts: dict[str, int] = {}
+            for event in tool_events:
+                counts[event.tool_name] = counts.get(event.tool_name, 0) + 1
+            tools_used = ", ".join(
+                f"{tool} x{count}" for tool, count in counts.items()
+            ) or "none"
+            if len(fired) < planned_tool_faults:
+                emit(
+                    "tool_fault_not_reached",
+                    item.result.repeat,
+                    f"{len(fired)} of {planned_tool_faults} planned tool fault(s) "
+                    f"fired (tools used: {tools_used})",
+                )
+
 
     call_counts = [len(item.calls) for item in passed_repeats]
     if len(call_counts) >= 2 and max(call_counts) - min(call_counts) >= 2:
@@ -278,6 +302,25 @@ def case_signals(
                 repeat,
                 f"passed despite {len(injections)} injected fault(s); first: "
                 f"{first_description} on call {first_number}, {next_call_message}",
+            )
+
+        tool_fault_events = [
+            event
+            for event in item.hook_events
+            if event.event == "PreToolUse" and event.injected is not None
+        ]
+        if tool_fault_events:
+            descriptions = list(
+                dict.fromkeys(
+                    f"{event.injected} {event.tool_name}"
+                    for event in tool_fault_events
+                )
+            )
+            emit(
+                "tool_fault_recovered",
+                repeat,
+                f"passed despite {len(tool_fault_events)} injected tool fault(s): "
+                f"{', '.join(descriptions)}",
             )
 
         budgets = (

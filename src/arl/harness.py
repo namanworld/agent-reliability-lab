@@ -51,6 +51,7 @@ from arl.egress import EgressGuard, proxy_env
 from arl.ids import new_ulid
 from arl.proxy.faults import FaultRegistry, InjectedCut
 from arl.proxy.inflight import InflightTracker
+from arl.proxy.tool_faults import ToolFaultRegistry
 from arl.runner import run_base_url, run_process
 from arl.store import TraceStore
 from arl.suite import (
@@ -162,11 +163,14 @@ async def run_repeat(
     faults: FaultRegistry | None = None,
     security: SecuritySpec | None = None,
     egress: EgressGuard | None = None,
+    tool_faults: ToolFaultRegistry | None = None,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
     try:
         if case.faults and faults is not None:
             faults.set(run_id, case.faults)
+        if case.tool_faults and tool_faults is not None:
+            tool_faults.set(run_id, case.tool_faults)
         if egress is not None:
             egress.set_run(run_id)
         return await _run_repeat(
@@ -184,10 +188,13 @@ async def run_repeat(
             faults=faults,
             security=security,
             egress=egress,
+            tool_faults=tool_faults,
         )
     finally:
         if faults is not None:
             faults.clear(run_id)
+        if tool_faults is not None:
+            tool_faults.clear(run_id)
         if egress is not None:
             egress.clear_run()
 
@@ -208,6 +215,7 @@ async def _run_repeat(
     faults: FaultRegistry | None,
     security: SecuritySpec | None,
     egress: EgressGuard | None,
+    tool_faults: ToolFaultRegistry | None,
 ) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
     extra = proxy_env(egress.proxy_url, base_url) if egress is not None else None
@@ -257,6 +265,13 @@ async def _run_repeat(
             return result(
                 "harness_error",
                 error="case has faults but no fault registry was provided",
+            )
+
+        if case.tool_faults and tool_faults is None:
+            close_quietly()
+            return result(
+                "harness_error",
+                error="case has tool_faults but no tool-fault registry was provided",
             )
 
         if agent.egress == "observe" and egress is None:

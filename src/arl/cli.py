@@ -216,6 +216,7 @@ async def run_suite(
                     faults=app.state.faults,
                     security=suite.security,
                     egress=egress,
+                    tool_faults=app.state.tool_faults,
                 )
                 case_results.append(result)
                 all_results.append(result)
@@ -267,6 +268,7 @@ def build_report_data(
                 store.calls_for_run(result.run_id),
                 store.tool_calls_for_run(result.run_id),
                 tuple(store.findings_for_run(result.run_id)),
+                tuple(store.hook_events_for_run(result.run_id)),
             )
             for result in results
         ]

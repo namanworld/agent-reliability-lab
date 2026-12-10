@@ -50,6 +50,7 @@ import logging
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 from urllib.parse import quote
@@ -69,10 +70,17 @@ from arl.proxy.faults import (
     error_event,
     status_fault_response,
 )
-from arl.proxy.hooks import HOOK_EVENTS, HookEvent, parse_hook_event
+from arl.proxy.hooks import (
+    HOOK_EVENTS,
+    HookEvent,
+    deny_body,
+    describe_tool_fault,
+    parse_hook_event,
+)
 from arl.proxy.inflight import InflightTracker
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
+from arl.proxy.tool_faults import ToolFaultRegistry
 from arl.scan import scan_tool_traffic
 from arl.store import TraceStore
 from arl.suite import ERROR_TYPES, SecuritySpec
@@ -162,8 +170,10 @@ def create_app(
     app.state.hook_events: list[HookEvent] = []
     app.state.inflight = InflightTracker()
     app.state.faults = FaultRegistry()
+    app.state.tool_faults = ToolFaultRegistry()
     inflight = app.state.inflight
     faults = app.state.faults
+    tool_faults = app.state.tool_faults
 
     def keep(
         recorder: CallRecorder,
@@ -580,6 +590,14 @@ def create_app(
         if hook is None:
             return Response(status_code=400)
 
+        tool_fault = (
+            tool_faults.next_fault(run_id, hook.tool_name)
+            if event == "PreToolUse"
+            else None
+        )
+        if tool_fault is not None:
+            hook = replace(hook, injected=describe_tool_fault(tool_fault))
+
         inflight.start(run_id)
         try:
             app.state.hook_events.append(hook)
@@ -589,6 +607,15 @@ def create_app(
             logger.exception("Could not store hook event")
         finally:
             inflight.done(run_id)
+
+        if tool_fault is not None:
+            if tool_fault.kind == "deny":
+                if tool_fault.message is None:
+                    raise ValueError("deny tool fault is missing a message")
+                return JSONResponse(deny_body(tool_fault.message))
+            if tool_fault.seconds is None:
+                raise ValueError("delay tool fault is missing seconds")
+            await asyncio.sleep(tool_fault.seconds)
 
         return Response(status_code=200)
 

@@ -39,6 +39,7 @@ class HookEvent:
     tool_name: str
     duration_ms: int | None = None  # Post* events, when Claude Code sends it
     is_interrupt: bool = False  # PostToolUseFailure: the user/harness interrupted the tool
+    injected: str | None = None
 
 
 def parse_hook_event(run_id: str, event: str, body: object) -> HookEvent | None:
@@ -82,12 +83,19 @@ def claude_code_hook_settings(base_url: str = "{arl_base_url}") -> str:
 
 def describe_tool_fault(fault: ToolFault) -> str:
     """'deny' or 'delay 3s': stored with the hook event, so reports can say what ARL did."""
-    # TODO (L2.3b): "deny" for kind deny; f"delay {fault.seconds:g}s" for kind delay
-    raise NotImplementedError
+    if fault.kind == "deny":
+        return "deny"
+    if fault.seconds is None:
+        raise ValueError("delay tool fault is missing seconds")
+    return f"delay {fault.seconds:g}s"
 
 
 def deny_body(message: str) -> dict:
     """Claude Code's PreToolUse answer for "don't run this tool"; the reason is shown to Claude."""
-    # TODO (L2.3b): {"hookSpecificOutput": {"hookEventName": "PreToolUse",
-    #   "permissionDecision": "deny", "permissionDecisionReason": message}}
-    raise NotImplementedError
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": message,
+        }
+    }

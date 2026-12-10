@@ -69,7 +69,7 @@ from arl.proxy.tools import (
 )
 from arl.scan import Finding, Hit
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -362,6 +362,17 @@ def migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_hooks ADD COLUMN injected TEXT")
+        conn.execute("PRAGMA user_version = 11")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -496,6 +507,10 @@ class TraceStore:
                 if version == 9:
                     migrate_v9_to_v10(self._conn)
                     version = 10
+
+                if version == 10:
+                    migrate_v10_to_v11(self._conn)
+                    version = 11
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -803,9 +818,10 @@ class TraceStore:
             self._conn.execute(
                 """
                 INSERT INTO tool_hooks (
-                    run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt
+                    run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt,
+                    injected
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     hook.run_id,
@@ -814,6 +830,7 @@ class TraceStore:
                     hook.tool_name,
                     hook.duration_ms,
                     int(hook.is_interrupt),
+                    hook.injected,
                 ),
             )
 
@@ -821,7 +838,8 @@ class TraceStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt
+                SELECT run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt,
+                       injected
                 FROM tool_hooks
                 WHERE run_id = ?
                 ORDER BY rowid
@@ -837,6 +855,7 @@ class TraceStore:
                 row["tool_name"],
                 row["duration_ms"],
                 bool(row["is_interrupt"]),
+                row["injected"],
             )
             for row in rows
         ]
