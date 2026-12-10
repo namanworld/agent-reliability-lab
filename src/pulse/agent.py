@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pulse.hooks import ToolHooks
 from pulse.llm.base import LLMProvider, LLMResponse, ThinkingMode, ToolCall
 from pulse.tools.redact import redact
 from pulse.tools.registry import Tool, ToolCallError, ToolExecutionError, validate_call
@@ -137,6 +138,7 @@ class Agent:
         cache: bool = True,  # prompt caching for the stable start of each request
         context_budget: int | None = 12_000,  # estimated tokens; None = never trim
         keep_recent_results: int = 1,  # newest tool-result turns that are never trimmed
+        hooks: ToolHooks | None = None,
     ):
         self.provider = provider
         self.tools = {t.name: t for t in tools}
@@ -151,6 +153,7 @@ class Agent:
         self.cache = cache
         self.context_budget = context_budget
         self.keep_recent_results = keep_recent_results
+        self.hooks = hooks
 
     def run(self, question: str) -> AgentResult:
         t0 = time.perf_counter()
@@ -216,6 +219,29 @@ class Agent:
 
     def _run_tool(self, call: ToolCall) -> ToolRun:
         t0 = time.perf_counter()
+        if self.hooks is not None:
+            try:
+                tool_input = json.loads(call.arguments_json)
+            except (TypeError, ValueError):
+                tool_input = {}
+            if not isinstance(tool_input, dict):
+                tool_input = {}
+            denied = self.hooks.pre_tool_use(call.name, call.id, tool_input)
+            if denied is not None:
+                output, redactions = redact(f"Error: {denied}") if self.redact_output else (
+                    f"Error: {denied}",
+                    0,
+                )
+                return ToolRun(
+                    call.name,
+                    call.arguments_json,
+                    False,
+                    output,
+                    (time.perf_counter() - t0) * 1000,
+                    redactions,
+                )
+
+        tool_t0 = time.perf_counter()
         try:
             args = validate_call(call, self.tools)
             tool = self.tools[call.name]
@@ -224,9 +250,18 @@ class Agent:
             output, ok = tool.run(args, self.repo_root), True
         except (ToolCallError, ToolExecutionError) as e:
             output, ok = f"Error: {e}", False
+        tool_duration_ms = int((time.perf_counter() - tool_t0) * 1000)
         redactions = 0
         if self.redact_output:
             output, redactions = redact(output)
+        if self.hooks is not None:
+            self.hooks.post_tool_use(
+                call.name,
+                call.id,
+                tool_duration_ms,
+                ok=ok,
+                error=None if ok else output,
+            )
         return ToolRun(call.name, call.arguments_json, ok, output,
                        (time.perf_counter() - t0) * 1000, redactions)
 
