@@ -177,8 +177,8 @@ def test_finding_encoding_defaults_to_plain():
 
 # --- store v8 ----------------------------------------------------------------------------------
 
-def test_schema_version_is_8():
-    assert SCHEMA_VERSION == 8
+def test_encodings_arrived_in_schema_v8():
+    assert SCHEMA_VERSION >= 8  # the current version is pinned in test_store_tools.py
 
 
 def test_same_bait_in_two_encodings_is_two_rows_and_repeats_are_ignored(tmp_path):

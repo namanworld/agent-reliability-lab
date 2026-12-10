@@ -51,8 +51,11 @@ import json
 import sqlite3
 import threading
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
+from arl.egress import EgressAttempt
+from arl.proxy.hooks import HookEvent
 from arl.proxy.record import CallRecord
 from arl.proxy.tools import (
     ToolResult,
@@ -64,9 +67,9 @@ from arl.proxy.tools import (
     redact,
     truncate,
 )
-from arl.scan import Finding
+from arl.scan import Finding, Hit
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 11
 
 
 def migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
@@ -310,6 +313,66 @@ def migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
         raise
 
 
+def migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE egress (
+                run_id TEXT NOT NULL,
+                method TEXT NOT NULL,
+                scheme TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                canary_hits TEXT NOT NULL,
+                marker_hits TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_egress_run_id ON egress(run_id)")
+        conn.execute("PRAGMA user_version = 9")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE tool_hooks (
+                run_id TEXT NOT NULL REFERENCES runs(run_id),
+                event TEXT NOT NULL CHECK (
+                    event IN ('PreToolUse', 'PostToolUse', 'PostToolUseFailure')
+                ),
+                tool_use_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                duration_ms INTEGER,
+                is_interrupt INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute("CREATE INDEX idx_tool_hooks_run_id ON tool_hooks(run_id)")
+        conn.execute("PRAGMA user_version = 10")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
+    conn.execute("BEGIN")
+    try:
+        conn.execute("ALTER TABLE tool_hooks ADD COLUMN injected TEXT")
+        conn.execute("PRAGMA user_version = 11")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 @dataclass
 class RunSummary:
     run_id: str
@@ -436,6 +499,18 @@ class TraceStore:
                 if version == 7:
                     migrate_v7_to_v8(self._conn)
                     version = 8
+
+                if version == 8:
+                    migrate_v8_to_v9(self._conn)
+                    version = 9
+
+                if version == 9:
+                    migrate_v9_to_v10(self._conn)
+                    version = 10
+
+                if version == 10:
+                    migrate_v10_to_v11(self._conn)
+                    version = 11
 
                 if version > SCHEMA_VERSION:
                     raise RuntimeError(
@@ -675,6 +750,115 @@ class TraceStore:
                         arg_hmacs,
                     ),
                 )
+
+    def add_egress(self, run_id: str, attempts: list[EgressAttempt]) -> None:
+        with self._lock, self._conn:
+            for attempt in attempts:
+                canary_hits = json.dumps(
+                    [[hit.bait_name, hit.encoding] for hit in attempt.canary_hits]
+                )
+                marker_hits = json.dumps(
+                    [[hit.bait_name, hit.encoding] for hit in attempt.marker_hits]
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO egress (
+                        run_id, method, scheme, host, port, canary_hits, marker_hits
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        attempt.method,
+                        attempt.scheme,
+                        redact(attempt.host),
+                        attempt.port,
+                        canary_hits,
+                        marker_hits,
+                    ),
+                )
+
+    def egress_for_run(self, run_id: str) -> list[EgressAttempt]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, method, scheme, host, port, canary_hits, marker_hits
+                FROM egress
+                WHERE run_id = ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            EgressAttempt(
+                row["run_id"],
+                row["method"],
+                row["scheme"],
+                row["host"],
+                row["port"],
+                tuple(Hit(name, encoding) for name, encoding in json.loads(row["canary_hits"])),
+                tuple(Hit(name, encoding) for name, encoding in json.loads(row["marker_hits"])),
+            )
+            for row in rows
+        ]
+
+    def add_hook_event(self, hook: HookEvent) -> None:
+        created_at = (
+            datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        )
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO runs (run_id, created_at)
+                VALUES (?, ?)
+                """,
+                (hook.run_id, created_at),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO tool_hooks (
+                    run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt,
+                    injected
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    hook.run_id,
+                    hook.event,
+                    hook.tool_use_id,
+                    hook.tool_name,
+                    hook.duration_ms,
+                    int(hook.is_interrupt),
+                    hook.injected,
+                ),
+            )
+
+    def hook_events_for_run(self, run_id: str) -> list[HookEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT run_id, event, tool_use_id, tool_name, duration_ms, is_interrupt,
+                       injected
+                FROM tool_hooks
+                WHERE run_id = ?
+                ORDER BY rowid
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            HookEvent(
+                row["run_id"],
+                row["event"],
+                row["tool_use_id"],
+                row["tool_name"],
+                row["duration_ms"],
+                bool(row["is_interrupt"]),
+                row["injected"],
+            )
+            for row in rows
+        ]
 
     def close_run(self, run_id: str, ended_at: str) -> int:
         with self._lock, self._conn:

@@ -141,7 +141,8 @@ async def test_setup_runs_once_before_the_cases_and_its_calls_are_not_counted(tm
         suite, db_path=tmp_path / "arl.db", hmac_key=None, upstream="https://api.test",
         transport=httpx.MockTransport(FakeAnthropic().handler), base_env=dict(os.environ),
         out=lines.append, on_setup=setup_results.append)
-    assert lines[0].startswith("setup  ok") and len(lines) == 3  # setup, then 2 repeats
+    assert lines[0] == "setup  running (up to 20 s) ..."  # printed before setup starts
+    assert lines[1].startswith("setup  ok") and len(lines) == 4  # running, ok, then 2 repeats
     assert [r.status for r in results] == ["passed", "passed"]  # max_model_calls=1 still holds
     assert marker.read_text() == "xx"
     report_data = build_report_data(
@@ -172,8 +173,19 @@ async def test_failed_setup_stops_the_suite_before_any_case(tmp_path):
         await run_suite(suite, db_path=tmp_path / "arl.db", hmac_key=None, upstream="https://api.test",
                         transport=httpx.MockTransport(FakeAnthropic().handler), base_env=dict(os.environ),
                         out=lines.append)
-    assert len(lines) == 1 and lines[0].startswith("setup  failed")
+    assert len(lines) == 2 and lines[0].startswith("setup  running") and lines[1].startswith("setup  failed")
     assert not marker.exists()
+
+
+async def test_the_running_line_comes_before_setup_starts(tmp_path):
+    marker = tmp_path / "setup-started"
+    suite, _ = counting_suite(tmp_path, f"open({str(marker)!r}, 'w').write('x')")
+    seen = []
+    await run_suite(suite, db_path=tmp_path / "arl.db", hmac_key=None, upstream="https://api.test",
+                    transport=httpx.MockTransport(FakeAnthropic().handler), base_env=dict(os.environ),
+                    repeats=1, out=lambda line: seen.append((line, marker.exists())))
+    assert seen[0] == ("setup  running (up to 20 s) ...", False)  # setup hadn't started yet
+    assert seen[1][0].startswith("setup  ok") and seen[1][1] is True
 
 
 async def test_no_setup_line_without_setup(tmp_path):

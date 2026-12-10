@@ -34,6 +34,7 @@ from pathlib import Path
 
 import httpx
 
+from arl.egress import EgressGuard
 from arl.harness import (
     CaseScore,
     RepeatResult,
@@ -169,12 +170,23 @@ async def run_suite(
     )
     server = task = None
 
+    egress = (
+        EgressGuard(suite.security)
+        if suite.agent.egress == "observe"
+        else None
+    )
+
     try:
         server, task, proxy_url = await start_proxy(app)
+        if egress is not None:
+            await egress.start()
         all_results: list[RepeatResult] = []
         scores: list[CaseScore] = []
 
         if suite.agent.setup:
+            # Say it BEFORE it runs: a setup can take minutes (an index re-embedding changed code)
+            # and printing only when it ends made a working setup look like a hang.
+            out(f"setup  running (up to {suite.agent.setup_timeout_s:g} s) ...")
             setup = await run_setup(
                 suite.agent,
                 proxy_url=proxy_url,
@@ -206,6 +218,8 @@ async def run_suite(
                     base_env=base_env,
                     faults=app.state.faults,
                     security=suite.security,
+                    egress=egress,
+                    tool_faults=app.state.tool_faults,
                 )
                 case_results.append(result)
                 all_results.append(result)
@@ -216,10 +230,14 @@ async def run_suite(
         return scores, all_results
     finally:
         try:
-            if server is not None:
-                await stop_proxy(server, task)
+            if egress is not None:
+                await egress.close()
         finally:
-            store.close()
+            try:
+                if server is not None:
+                    await stop_proxy(server, task)
+            finally:
+                store.close()
 
 
 def _positive_repeats(value: str) -> int:
@@ -253,6 +271,7 @@ def build_report_data(
                 store.calls_for_run(result.run_id),
                 store.tool_calls_for_run(result.run_id),
                 tuple(store.findings_for_run(result.run_id)),
+                tuple(store.hook_events_for_run(result.run_id)),
             )
             for result in results
         ]

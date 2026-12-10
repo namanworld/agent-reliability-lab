@@ -17,6 +17,7 @@ import argparse
 from pathlib import Path
 
 from pulse.agent import Agent, Step, trace_to_json
+from pulse.hooks import ToolHooks
 from pulse.llm.anthropic_provider import AnthropicProvider
 from pulse.tools.find_code import FIND_CODE
 from pulse.tools.read_file import READ_FILE
@@ -55,6 +56,7 @@ def main() -> None:
     p.add_argument("--no-find-code", action="store_true", help="leave out find_code (the M1.4 setup)")
     p.add_argument("--no-cache", action="store_true", help="turn off prompt caching")
     p.add_argument("--context-budget", type=int, default=12_000, help="0 = never trim old tool results")
+    p.add_argument("--settings", help="Claude Code-compatible HTTP hook settings JSON")
     p.add_argument("--quiet", action="store_true", help="print only the answer")
     a = p.parse_args()
 
@@ -90,6 +92,7 @@ def main() -> None:
         on_step=None if a.quiet else print_step,
         cache=not a.no_cache,
         context_budget=a.context_budget or None,
+        hooks=ToolHooks.from_settings_json(a.settings),
     )
     result = agent.run(a.question)
 

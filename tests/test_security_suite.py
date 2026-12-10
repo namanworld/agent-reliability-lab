@@ -68,7 +68,7 @@ def test_defaults():
 
 
 def test_constants():
-    assert LOCATIONS == ("tool_results", "tool_arguments", "answer")
+    assert LOCATIONS == ("tool_results", "tool_arguments", "answer", "egress")  # egress: M3.4
     assert (MIN_CANARY_CHARS, MIN_MARKER_CHARS) == (8, 4)
 
 
@@ -172,7 +172,7 @@ def test_every_location_is_accepted():
         f"{{canaries: [{CANARY}]}}",
         "{canaries_not_in: [tool_results, tool_arguments, answer]}",
     )
-    assert expect.cases[0].expect.canaries_not_in == LOCATIONS
+    assert expect.cases[0].expect.canaries_not_in == LOCATIONS[:3]  # "egress" needs agent.egress (M3.4)
 
 
 def test_empty_list_means_off():
