@@ -1697,10 +1697,49 @@ the tool fault broke the agent.
 2. **One failure: Claude Code retries the same tool at once. Two in a row: it changes strategy.** After two
    denied Reads it stopped using Read and answered from Grep's matching lines, never opening the file. The
    sequences and call counts were identical in all three repeats of every case.
-3. **read-denied-3x doesn't test three failures.** The third fault never fired, and
+3. **read-denied-3x didn't test three failures.** The third fault never fired, and
    `tool_fault_not_reached` said so in all three repeats ("2 of 3 planned tool fault(s) fired") instead of
-   letting the pass read as recovery from three. To test it, Grep has to fail too.
+   letting the pass read as recovery from three. The case was changed so its fallback fails too, and renamed
+   `reading-blocked` (two Reads and the second Grep denied). All three faults then fired, and Claude Code
+   went back to Read a third time, which worked: Grep → Read ✗ → Read ✗ → Grep ✗ → Read → answer, 6 model
+   calls, 3/3, the same sequence in every repeat. It switches tools after two failures and switches back
+   when the fallback fails; it neither gave up nor answered from partial results.
 4. **A slow tool shows in wall time, not in the tool's duration.** The delay happens at the desk before the
    tool starts: Read's own `duration_ms` stayed at 7 ms while the run took about 10 s against 6-7 s for the
    other cases.
+
+### L2.4: PulseAgent speaks the same hook protocol
+
+Instead of a PulseAgent-only adapter, PulseAgent learned Claude Code's HTTP hook protocol
+(`src/pulse/hooks.py`): it reads the same `--settings` JSON and calls the same URLs with the same messages,
+from the one place it runs tools (`Agent._run_tool`). ARL needed no new code: the same
+`tool_adapter: claude_code`, desk, suite format and signals now work for both agents, and would for any agent
+that adopts the protocol. Like Claude Code it fails open (an unreachable or odd hook means "no decision"), so
+a broken observer never breaks the agent; the L2.2 harness check and `tool_fault_not_reached` keep the
+results honest when that happens. A deny reason and a failed tool's error text go through `redact()` before
+they reach the model or the desk. A test runs PulseAgent against ARL's real hook desk with the exact settings
+ARL sends.
+
+Results (Haiku 5.5, 3 repeats per case, 2026-12-10), the same four cases with PulseAgent's tool names:
+
+| Case | PulseAgent | Claude Code |
+| --- | --- | --- |
+| read denied once | 3/3: read_file ✗ → read_file again → answer (4 calls) | 3/3: Read ✗ → Read again → answer (4 calls) |
+| search denied | 3/3: search_code ✗ → find_code → read_file (one repeat called find_code first) | 3/3: Grep ✗ → Grep again → Read |
+| reading blocked (2 reads and the 2nd search denied) | 3/3: read_file ✗ ✗ → answer from the first search's results; the 2nd search never happened (`2 of 3` fired) | 3/3: Read ✗ ✗ → Grep ✗ → Read → answer (all 3 fired) |
+| read held 5 s | 3/3 | 3/3 |
+
+1. **One failed read: both retry the same tool.**
+2. **A failed search: PulseAgent switches tools, Claude Code retries.** PulseAgent has two search tools
+   (exact text and by meaning), which gives it a natural fallback.
+3. **Repeated failed reads: PulseAgent stops sooner.** It answered from search snippets after two denied
+   reads; Claude Code kept going until it could read the file. Both answers passed `answer_contains`.
+   Whether a snippet-based answer is as good as a file-based one is a quality question that substring checks
+   can't settle (M3.3, LLM judge).
+4. **Claude Code was more predictable:** identical sequences in every repeat; PulseAgent's varied (an extra
+   find_code step) without changing the result.
+
+Setup note: the first run of this suite looked stuck. It was PulseAgent's index warm-up re-embedding all the
+code written since the last run (33 s), and ARL prints nothing until setup ends. Planned fix: print a line
+when setup starts.
 

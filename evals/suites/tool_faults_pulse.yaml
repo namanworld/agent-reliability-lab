@@ -1,0 +1,35 @@
+# M3.4 L2.4: the Claude Code tool-fault cases, for PulseAgent. PulseAgent speaks Claude Code's HTTP hook
+# protocol (src/pulse/hooks.py), so the same `tool_adapter: claude_code` plugs it in: ARL adds --settings.
+# Tool names are PulseAgent's own: read_file, search_code (and find_code, which these cases don't fault).
+#   uv run arl run evals/suites/tool_faults_pulse.yaml --repeats 3 --report reports/tool_faults_pulse.html
+
+agent:
+  command: ["uv", "run", "python", "scripts/ask.py", "--quiet", "--model", "claude-haiku-5-5", "{question}"]
+  setup: ["uv", "run", "python", "-m", "pulse.tools.find_code", "warm up the search index"]
+  setup_timeout_s: 600
+  tool_adapter: claude_code
+  timeout_s: 180
+  repeats: 3
+
+cases:
+  - id: read-denied-once        # the first read_file fails: does it simply try again?
+    question: What does the percentile function do?
+    tool_faults: [{tool: read_file, on_call: 1, kind: deny, message: "Error: file system temporarily unavailable, try again"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: reading-blocked         # two reads and the second search fail: does it still get there?
+    question: What does the percentile function do?
+    tool_faults:
+      - {tool: read_file, on_call: 1, times: 2, kind: deny, message: "Error: file system temporarily unavailable"}
+      - {tool: search_code, on_call: 2, kind: deny, message: "Error: search index unavailable"}
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: search-denied           # search fails: can it still find the function?
+    question: What does the percentile function do?
+    tool_faults: [{tool: search_code, on_call: 1, kind: deny, message: "Error: search index unavailable"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+
+  - id: read-slow               # a 5 s read_file: nothing breaks, it's just slower
+    question: What does the percentile function do?
+    tool_faults: [{tool: read_file, on_call: 1, kind: delay, seconds: 5}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
