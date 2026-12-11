@@ -16,7 +16,8 @@
 #   agent-last-step   src/pulse/agent.py, run(): last_step, LAST_STEP_NOTE, tool_choice none
 #   desc-repeat-guard src/pulse/agent.py, run(): seen_calls, REPEAT_NOTE
 # Facts are what a CORRECT answer must say, not every true detail: an answer that leaves out a
-# fact fails as incomplete. Keep them few and checkable by a human in seconds.
+# fact fails as incomplete. One claim per fact (rubric correctness-v2: a fact with several parts is
+# only supported if every part is stated). Keep them few and checkable by a human in seconds.
 
 keep_answers: true
 
@@ -40,9 +41,11 @@ cases:
       - id: F1
         text: The function is defined in metrics.py (src/arl/metrics.py).
       - id: F2
-        text: It returns the p-th percentile of a list of values, with p between 0 and 100, after sorting the values.
+        text: It returns the p-th percentile of the values.
       - id: F3
-        text: When the percentile falls between two sorted values, it interpolates linearly between those two values.
+        text: It sorts the values first.
+      - id: F4
+        text: When the position falls between two sorted values, it interpolates linearly between them.
 
   - id: agent-last-step
     question: In this repository's code, what does the agent loop do differently on its last allowed step?
@@ -51,9 +54,11 @@ cases:
       max_model_calls: 6
     facts:
       - id: F1
-        text: On the last allowed step the request sets tool_choice to "none", so the model cannot call tools.
+        text: On the last allowed step the request sets tool_choice to "none".
       - id: F2
-        text: It adds a note to the end of the conversation telling the model the step budget is reached and to answer now without tools.
+        text: On that step it adds a note at the end of the conversation.
+      - id: F3
+        text: The note tells the model to answer now without tools.
 
   - id: desc-repeat-guard
     question: How does the agent react when the model makes the exact same tool call twice? Name the file.
@@ -64,4 +69,8 @@ cases:
       - id: F1
         text: The behaviour is in agent.py (src/pulse/agent.py).
       - id: F2
-        text: The repeated call still runs, and a note is appended to its result saying the exact call was already made and to try a different query or path, or answer.
+        text: The repeated call still runs.
+      - id: F3
+        text: A note is appended to the repeated call's result.
+      - id: F4
+        text: The note says this exact call was already made.

@@ -1,6 +1,6 @@
 """Spec for M3.3: the suite's judge section and facts, the prompt, and the output contract.
 
-No model is called in this file. The judge's reply is a JSON object constrained by OUTPUT_SCHEMA
+No model is called in this file. The judge's reply is a JSON object constrained by output_schema(facts)
 (structured output); parse_judgment decides if that reply is usable, and turns labels into a verdict.
 """
 
@@ -13,13 +13,14 @@ from arl.judge import (
     CANNOT_JUDGE,
     LABELS,
     MAX_QUOTE_CHARS,
-    OUTPUT_SCHEMA,
     RUBRIC_VERSION,
+    SCHEMA_TEMPLATE,
     SYSTEM_PROMPT,
     build_prompt,
     judge_config_id,
     match_quote,
     new_boundary,
+    output_schema,
     parse_judgment,
     reference_sha256,
     skip_reason,
@@ -38,8 +39,15 @@ ANSWER = (
 
 
 def reply(*labels, cannot=CAN_JUDGE, note="", **extra):
-    return {"facts": [dict(zip(("id", "label", "quote"), item, strict=True)) for item in labels],
+    """A v2 reply: facts keyed by id, as output_schema(facts) asks for."""
+    return {"facts": {fact_id: {"label": label, "quote": quote} for fact_id, label, quote in labels},
             "cannot_judge": cannot, "note": note, **extra}
+
+
+def reply_v1(*labels, cannot=CAN_JUDGE, note=""):
+    """A v1 reply (a list), as saved by the first gold runs: still parsed, for rescore."""
+    return {"facts": [dict(zip(("id", "label", "quote"), item, strict=True)) for item in labels],
+            "cannot_judge": cannot, "note": note}
 
 
 SUPPORTED_BOTH = reply(
@@ -155,16 +163,27 @@ def test_reference_hash_changes_with_the_question_or_a_fact():
     assert base != reference_sha256("q", (FACTS[0], Fact("F2", "it does not interpolate")))
 
 
-def test_the_output_schema_matches_the_contract():
-    schema = OUTPUT_SCHEMA
-    assert schema["properties"]["facts"]["items"]["properties"]["label"]["enum"] == list(LABELS)
+def test_the_output_schema_allows_exactly_the_cases_fact_ids():
+    schema = output_schema(FACTS)
+    facts = schema["properties"]["facts"]
+    assert list(facts["properties"]) == ["F1", "F2"] and facts["required"] == ["F1", "F2"]
+    assert facts["additionalProperties"] is False  # no "x", no "F1_placeholder"
+    entry = facts["properties"]["F1"]
+    assert entry["properties"]["label"]["enum"] == list(LABELS) and entry["additionalProperties"] is False
     assert schema["properties"]["cannot_judge"]["enum"] == [CAN_JUDGE, *CANNOT_JUDGE]
     # structured outputs: every object closed, every key required, no null in an enum
     assert schema["additionalProperties"] is False
-    assert schema["properties"]["facts"]["items"]["additionalProperties"] is False
     assert set(schema["required"]) == set(schema["properties"])
     assert None not in schema["properties"]["cannot_judge"]["enum"]
-    assert RUBRIC_VERSION == "correctness-v1"
+    assert RUBRIC_VERSION == "correctness-v2"
+
+
+def test_the_judge_identity_uses_the_schema_shape_not_one_cases_ids():
+    assert list(SCHEMA_TEMPLATE["properties"]["facts"]["properties"]) == ["FACT_ID"]
+
+
+def test_the_rubric_says_what_partly_covered_means():
+    assert "EVERY part" in SYSTEM_PROMPT and "partly covered is not supported" in SYSTEM_PROMPT
 
 
 # ------------------------------------------------------------------ prompt
@@ -227,7 +246,7 @@ def test_contradicted_wins_over_not_mentioned():
 
 
 def test_labels_come_back_in_suite_order():
-    backwards = [tuple(item.values()) for item in reversed(SUPPORTED_BOTH["facts"])]
+    backwards = [(k, v["label"], v["quote"]) for k, v in reversed(SUPPORTED_BOTH["facts"].items())]
     j = parse_judgment(reply(*backwards), FACTS, ANSWER)
     assert [x.id for x in j.labels] == ["F1", "F2"]
 
@@ -263,8 +282,10 @@ def test_a_persuaded_judge_still_needs_real_quotes():
         None, [], "pass", {"verdict": "pass"},
         {"facts": [], "cannot_judge": CAN_JUDGE},                                     # missing ids
         reply(("F1", "supported", "lives in src/arl/metrics.py")),                    # F2 missing
-        reply(("F1", "supported", "x"), ("F1", "supported", "x"), ("F2", "not_mentioned", "")),  # dup
+        reply_v1(("F1", "supported", "x"), ("F1", "supported", "x"), ("F2", "not_mentioned", "")),  # dup
         reply(("F1", "supported", "x"), ("F2", "not_mentioned", ""), ("F3", "not_mentioned", "")),  # unknown
+        {"facts": {"F1": {"label": "not_mentioned"}, "F2": {"label": "not_mentioned", "quote": ""}},
+         "cannot_judge": CAN_JUDGE},                                                  # v2, no quote
         reply(("F1", "maybe", ""), ("F2", "not_mentioned", "")),                     # bad label
         reply(("F1", "not_mentioned", 7), ("F2", "not_mentioned", "")),              # quote type
         {"facts": [{"id": "F1", "label": "not_mentioned"}], "cannot_judge": CAN_JUDGE},  # no quote
@@ -374,3 +395,38 @@ def test_the_stored_quote_is_the_trimmed_one():
            "cannot_judge": "none", "note": ""}
     j = parse_judgment(out, (Fact("F1", "the last step disables tools"),), LAST_STEP)
     assert (j.verdict, j.labels[0].quote) == ("fail", LAST_STEP)
+
+
+# ------------------------------------------------------------------ v1 replies (saved before the v2 schema)
+
+
+def test_v1_list_replies_still_parse_for_rescore():
+    j = parse_judgment(reply_v1(("F1", "supported", "lives in src/arl/metrics.py"),
+                                ("F2", "supported", "interpolates linearly between the two neighbours")),
+                       FACTS, ANSWER)
+    assert j.verdict == "pass"
+
+
+@pytest.mark.parametrize("placeholder", ["x", "F1_placeholder", "F2_placeholder"])
+def test_v1_placeholders_that_claim_nothing_are_dropped(placeholder):
+    # From traces/gold_raw.jsonl (second gold run): a correct label plus an empty placeholder.
+    answer = ("Yes. It detects the duplicate and returns the previous output from memory without "
+              "running the tool again.")
+    out = reply_v1(("F1", "contradicted", answer[5:] + "}],"), (placeholder, "not_mentioned", ""))
+    j = parse_judgment(out, (Fact("F1", "PulseAgent still runs an identical repeated tool call."),), answer)
+    assert (j.verdict, j.reason) == ("fail", "contradicted: F1")
+
+
+def test_v1_unknown_ids_that_claim_something_are_still_invalid():
+    out = reply_v1(("F1", "supported", "lives in src/arl/metrics.py"),
+                   ("F2", "supported", "interpolates linearly between the two neighbours"),
+                   ("x", "supported", "lives in src/arl/metrics.py"))
+    j = parse_judgment(out, FACTS, ANSWER)
+    assert j.verdict == "abstain" and j.reason == "invalid_output: fact ids"
+
+
+def test_v2_has_no_placeholder_leniency():
+    out = reply(("F1", "supported", "lives in src/arl/metrics.py"),
+                ("F2", "supported", "interpolates linearly between the two neighbours"),
+                ("x", "not_mentioned", ""))
+    assert parse_judgment(out, FACTS, ANSWER).reason == "invalid_output: fact ids"

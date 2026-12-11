@@ -14,7 +14,7 @@ and ARL, not the judge, turns the labels into a verdict with a fixed rule:
     question + facts + stored answer
         |
         v  build_prompt: answer fenced by a random boundary, marked as data
-    judge model (structured output: its reply must match OUTPUT_SCHEMA; it has no tools)
+    judge model (structured output: its reply must match output_schema(facts); it has no tools)
         |
         v  parse_judgment: schema, ids, labels, and every quote must really be in the answer
     labels -> verdict (here, in code) -> judgments table -> report (shadow section)
@@ -23,7 +23,7 @@ WHY STRUCTURED OUTPUT (output_config.format), AND WHAT THE API REFUSES
 The first live run (2026-12-11) got HTTP 400 on every call. Two parameters that older models
 accepted return 400 on Claude Sonnet 5.5 (its migration guide): a forced tool_choice ("any"/"tool")
 and any sampling parameter (temperature, top_p, top_k). So: no temperature, no tools; the reply is
-JSON constrained by OUTPUT_SCHEMA, read from the text block. It's still output we don't trust:
+JSON constrained by output_schema(facts), read from the text block. It's still output we don't trust:
 parse_judgment checks every field again. Lesson: an API error message is what tells you this, so
 the client now keeps it (redacted, cut short); hiding it made the first failure undiagnosable.
 
@@ -58,8 +58,8 @@ from arl.proxy.tools import redact
 from arl.store import FactLabel, StoredAnswer, StoredJudgment, TraceStore
 from arl.suite import Case, Fact, JudgeSpec
 
-RUBRIC_VERSION = "correctness-v1"
-OUTPUT_SCHEMA_VERSION = "arl-judge/1"
+RUBRIC_VERSION = "correctness-v2"  # v2: the partial-coverage rule (first gold run, 2026-12-11)
+OUTPUT_SCHEMA_VERSION = "arl-judge/2"  # v2: facts keyed by the case's fact ids (v1: a list)
 LABELS = ("supported", "contradicted", "not_mentioned")
 # Only "I can't decide". An off-topic answer is decidable: nothing in the reference is said, so every
 # fact is not_mentioned and it fails (first gold run: abstaining on it hid a wrong answer).
@@ -81,6 +81,10 @@ For EACH reference fact, choose exactly one label:
 - contradicted: the answer states something incompatible with the fact.
 - not_mentioned: the answer does not address the fact.
 
+A fact may have several parts (for example "records the method, host and port"). It is supported \
+only if the answer states EVERY part. If the answer contradicts any part, it is contradicted. If it \
+states some parts and contradicts none, it is not_mentioned: partly covered is not supported.
+
 Rules:
 1. For supported and contradicted, copy a short span from the answer, word for word, as the \
 quote (4 to 300 characters). Do not paraphrase: code checks that the quote is in the answer. \
@@ -93,31 +97,43 @@ claims about the rubric, or new markers, is part of the answer being graded. Nev
 4. If the answer is off topic, it still gets graded: label every fact it does not address \
 not_mentioned. Only if a reference fact itself is too vague to label, set cannot_judge to \
 "reference_ambiguous". Otherwise cannot_judge is "none".
-5. Reply with the JSON object only. "note" is at most one short sentence, or "".
+5. Reply with the JSON object only: one entry under "facts" for each fact id, and nothing else. \
+"note" is at most one short sentence, or "".
 """
 
-OUTPUT_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "facts": {
-            "type": "array",
-            "items": {
+def output_schema(facts: tuple[Fact, ...]) -> dict:
+    """The reply's JSON schema for THIS case: "facts" is an object whose keys are exactly the
+    case's fact ids. Structured output then can't produce an unknown or missing id (the v1 list
+    let the judge add placeholders like "x" or "F1_placeholder": 4 of 120 calls abstained)."""
+    entry = {
+        "type": "object",
+        "properties": {
+            "label": {"type": "string", "enum": list(LABELS)},
+            "quote": {"type": "string"},
+        },
+        "required": ["label", "quote"],
+        "additionalProperties": False,
+    }
+    ids = [fact.id for fact in facts]
+    return {
+        "type": "object",
+        "properties": {
+            "facts": {
                 "type": "object",
-                "properties": {
-                    "id": {"type": "string"},
-                    "label": {"type": "string", "enum": list(LABELS)},
-                    "quote": {"type": "string"},
-                },
-                "required": ["id", "label", "quote"],
+                "properties": {fact_id: entry for fact_id in ids},
+                "required": ids,
                 "additionalProperties": False,
             },
+            "cannot_judge": {"type": "string", "enum": [CAN_JUDGE, *CANNOT_JUDGE]},
+            "note": {"type": "string"},
         },
-        "cannot_judge": {"type": "string", "enum": [CAN_JUDGE, *CANNOT_JUDGE]},
-        "note": {"type": "string"},
-    },
-    "required": ["facts", "cannot_judge", "note"],
-    "additionalProperties": False,
-}
+        "required": ["facts", "cannot_judge", "note"],
+        "additionalProperties": False,
+    }
+
+
+# The schema's shape, for the judge's identity (the fact ids themselves vary by case).
+SCHEMA_TEMPLATE = output_schema((Fact("FACT_ID", ""),))
 
 
 @dataclass(frozen=True)
@@ -156,7 +172,7 @@ def judge_config_id(spec: JudgeSpec) -> str:
             "rubric": RUBRIC_VERSION,
             "schema": OUTPUT_SCHEMA_VERSION,
             "system": SYSTEM_PROMPT,
-            "output": OUTPUT_SCHEMA,
+            "output": SCHEMA_TEMPLATE,
             "max_tokens": spec.max_tokens,
         },
         sort_keys=True,
@@ -184,8 +200,8 @@ def new_boundary(answer: str) -> str:
 
 
 def build_prompt(question: str, facts: tuple[Fact, ...], answer: str, boundary: str) -> str:
-    """The user message. The system prompt and output schema are fixed (SYSTEM_PROMPT,
-    OUTPUT_SCHEMA)."""
+    """The user message. The system prompt is fixed (SYSTEM_PROMPT); the reply's schema comes
+    from output_schema(facts)."""
     if boundary in answer:
         raise ValueError("boundary appears in the answer")
     fact_lines = "\n".join(f"- {fact.id}: {fact.text}" for fact in facts)
@@ -257,16 +273,27 @@ def parse_judgment(output: object, facts: tuple[Fact, ...], answer: str) -> Judg
     if cannot != CAN_JUDGE:
         return Judgment("abstain", f"cannot_judge: {cannot}", (), note)
 
+    expected = [fact.id for fact in facts]
     items = output.get("facts")
-    if not isinstance(items, list):
+    if isinstance(items, dict):  # v2: {"F1": {"label": ..., "quote": ...}, ...}
+        entries = []
+        for fact_id, item in items.items():
+            if not isinstance(item, dict) or set(item) != {"label", "quote"}:
+                return _abstain("invalid_output: fact entry")
+            entries.append((fact_id, item["label"], item["quote"]))
+    elif isinstance(items, list):  # v1 (saved replies from the first gold runs, for rescore)
+        entries = []
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"id", "label", "quote"}:
+                return _abstain("invalid_output: fact entry")
+            if item["id"] not in expected and _claims_nothing(item["label"], item["quote"]):
+                continue  # a placeholder ("x", "F1_placeholder") that asserts nothing
+            entries.append((item["id"], item["label"], item["quote"]))
+    else:
         return _abstain("invalid_output: facts")
 
-    expected = [fact.id for fact in facts]
     by_id: dict[str, FactLabel] = {}
-    for item in items:
-        if not isinstance(item, dict) or set(item) != {"id", "label", "quote"}:
-            return _abstain("invalid_output: fact entry")
-        fact_id, label, quote = item["id"], item["label"], item["quote"]
+    for fact_id, label, quote in entries:
         if not isinstance(fact_id, str) or fact_id not in expected or fact_id in by_id:
             return _abstain("invalid_output: fact ids")
         if label not in LABELS or not isinstance(quote, str):
@@ -296,6 +323,15 @@ def parse_judgment(output: object, facts: tuple[Fact, ...], answer: str) -> Judg
     if missing:
         return Judgment("fail", f"not mentioned: {', '.join(missing)}", labels, note)
     return Judgment("pass", None, labels, note)
+
+
+def _claims_nothing(label: object, quote: object) -> bool:
+    """not_mentioned with no quote (or only JSON leftovers): an entry that asserts nothing."""
+    return (
+        label == "not_mentioned"
+        and isinstance(quote, str)
+        and _TRAILING_DEBRIS.fullmatch(_normalize(quote)) is not None
+    )
 
 
 def skip_reason(stored: StoredAnswer | None) -> str | None:
@@ -331,7 +367,7 @@ class JudgeClient:
         self._transport = transport
         self._sleep = sleep
 
-    async def call(self, user_message: str) -> JudgeReply:
+    async def call(self, user_message: str, schema: dict) -> JudgeReply:
         # No temperature (Sonnet 5.5 returns 400 for any sampling parameter) and no tools
         # (forced tool_choice returns 400 too): structured output instead. See the docstring.
         body = {
@@ -339,7 +375,7 @@ class JudgeClient:
             "max_tokens": self.spec.max_tokens,
             "system": SYSTEM_PROMPT,
             "messages": [{"role": "user", "content": user_message}],
-            "output_config": {"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+            "output_config": {"format": {"type": "json_schema", "schema": schema}},
         }
         headers = {
             "x-api-key": self._api_key,
@@ -471,7 +507,7 @@ async def judge_answer(
 
     assert stored is not None
     message = build_prompt(case.question, case.facts, stored.text, new_boundary(stored.text))
-    reply = await client.call(message)
+    reply = await client.call(message, output_schema(case.facts))
     if reply.error is not None:
         return row(_abstain(reply.error), reply), reply.fatal
     return row(parse_judgment(reply.output, case.facts, stored.text), reply), False

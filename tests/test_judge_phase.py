@@ -31,7 +31,7 @@ from test_harness import AGENT as GREETER
 from test_proxy_app import FakeAnthropic
 
 from arl.cli import build_report_data, exit_code, judge_command, run_suite
-from arl.judge import OUTPUT_SCHEMA, JudgeClient, judge_config_id
+from arl.judge import JudgeClient, judge_config_id, output_schema
 from arl.report import ALLOWED_TAGS, render_report
 from arl.store import TraceStore
 from arl.suite import AgentSpec, Case, Expect, Fact, JudgeSpec, Suite
@@ -53,7 +53,7 @@ class FakeJudge:
 
     def __init__(self, decide=None, statuses=(), body=None, stop_reason="tool_use"):
         self.decide = decide or (
-            lambda message: {"facts": [], "cannot_judge": "reference_ambiguous", "note": ""}
+            lambda message: {"facts": {}, "cannot_judge": "reference_ambiguous", "note": ""}
         )
         self.statuses = list(statuses)
         self.body = body
@@ -97,13 +97,14 @@ def client(fake):
 @pytest.mark.anyio
 async def test_the_request_uses_structured_output_and_no_refused_parameters():
     fake = FakeJudge()
-    reply = await client(fake).call("hello")
+    schema = output_schema((Fact("F1", "x"),))
+    reply = await client(fake).call("hello", schema)
     (request,) = fake.requests
     body = json.loads(request.content)
     assert request.url == "https://api.test/v1/messages"
     assert request.headers["x-api-key"] == "sk-ant-test"
     assert body["model"] == "claude-sonnet-5-5"
-    assert body["output_config"] == {"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
+    assert body["output_config"] == {"format": {"type": "json_schema", "schema": schema}}
     # Each of these returns HTTP 400 on Claude Sonnet 5.5:
     assert not {"temperature", "top_p", "top_k", "tools", "tool_choice", "thinking"} & set(body)
     assert body["messages"] == [{"role": "user", "content": "hello"}]
@@ -114,21 +115,21 @@ async def test_the_request_uses_structured_output_and_no_refused_parameters():
 @pytest.mark.anyio
 async def test_overload_is_retried_twice_then_succeeds():
     fake = FakeJudge(statuses=[529, "timeout"])
-    reply = await client(fake).call("hello")
+    reply = await client(fake).call("hello", {})
     assert reply.error is None and len(fake.requests) == 3
 
 
 @pytest.mark.anyio
 async def test_three_failures_give_up():
     fake = FakeJudge(statuses=[529, 529, 529, 529])
-    reply = await client(fake).call("hello")
+    reply = await client(fake).call("hello", {})
     assert reply.error == "judge_unavailable: HTTP 529" and len(fake.requests) == 3
 
 
 @pytest.mark.anyio
 async def test_a_400_is_not_retried_and_says_why_safely():
     fake = FakeJudge(statuses=[400])
-    reply = await client(fake).call("hello")
+    reply = await client(fake).call("hello", {})
     assert len(fake.requests) == 1 and reply.fatal is True
     assert reply.error.startswith(
         "judge_unavailable: HTTP 400 invalid_request_error: temperature: not supported"
@@ -139,7 +140,7 @@ async def test_a_400_is_not_retried_and_says_why_safely():
 
 @pytest.mark.anyio
 async def test_a_retried_529_is_not_fatal():
-    reply = await client(FakeJudge(statuses=[529, 529, 529])).call("hello")
+    reply = await client(FakeJudge(statuses=[529, 529, 529])).call("hello", {})
     assert reply.fatal is False
 
 
@@ -156,13 +157,13 @@ async def test_a_retried_529_is_not_fatal():
     ],
 )
 async def test_replies_without_one_tool_call_are_invalid(body, error):
-    reply = await client(FakeJudge(body=body)).call("hello")
+    reply = await client(FakeJudge(body=body)).call("hello", {})
     assert reply.output is None and error in reply.error
 
 
 @pytest.mark.anyio
 async def test_a_reply_cut_at_max_tokens_is_not_trusted():
-    reply = await client(FakeJudge(stop_reason="max_tokens")).call("hello")
+    reply = await client(FakeJudge(stop_reason="max_tokens")).call("hello", {})
     assert reply.output is None and reply.error == "invalid_output: hit max_tokens"
 
 
@@ -182,7 +183,7 @@ def judged_suite(facts=FACTS, keep=True, judge=SPEC, answer_contains=()):
 def quote_last_line(message):
     """A judge that labels F1 supported, quoting the answer's last line."""
     answer = message.split(">>>\n", 1)[1].split("\n<<<END ANSWER", 1)[0]
-    return {"facts": [{"id": "F1", "label": "supported", "quote": answer.strip().splitlines()[-1]}],
+    return {"facts": {"F1": {"label": "supported", "quote": answer.strip().splitlines()[-1]}},
             "cannot_judge": "none", "note": ""}
 
 
@@ -221,7 +222,7 @@ async def test_every_repeat_is_judged_after_all_repeats(tmp_path):
 @pytest.mark.anyio
 async def test_the_judge_never_changes_statuses_scores_or_exit_code(tmp_path):
     suite = judged_suite(answer_contains=("never in the answer",))
-    fail_everything = FakeJudge(lambda m: {"facts": [{"id": "F1", "label": "not_mentioned", "quote": ""}],
+    fail_everything = FakeJudge(lambda m: {"facts": {"F1": {"label": "not_mentioned", "quote": ""}},
                                            "cannot_judge": "none", "note": ""})
     _db, scores_a, results_a, _ = await run(tmp_path / "a", suite, fail_everything)
     pass_everything = FakeJudge(quote_last_line)
@@ -289,7 +290,9 @@ async def test_cases_without_facts_are_not_judged_and_need_no_key(tmp_path):
 async def test_the_judge_sees_the_question_the_facts_and_the_answer(tmp_path):
     fake = FakeJudge(quote_last_line)
     await run(tmp_path, judged_suite(), fake)
-    message = json.loads(fake.requests[0].content)["messages"][0]["content"]
+    body = json.loads(fake.requests[0].content)
+    assert body["output_config"]["format"]["schema"] == output_schema(FACTS)  # this case's ids
+    message = body["messages"][0]["content"]
     assert "say hi" in message and "- F1: the agent replied" in message
     assert "<<<ANSWER " in message and "<<<END ANSWER " in message
 

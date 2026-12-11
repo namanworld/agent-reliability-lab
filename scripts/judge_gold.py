@@ -35,7 +35,14 @@ import os
 import sys
 from pathlib import Path
 
-from arl.judge import JudgeClient, Judgment, build_prompt, new_boundary, parse_judgment
+from arl.judge import (
+    JudgeClient,
+    Judgment,
+    build_prompt,
+    new_boundary,
+    output_schema,
+    parse_judgment,
+)
 from arl.judge_gold import (
     GoldError,
     failed_quotes,
@@ -83,7 +90,7 @@ async def judge_all(items, client: JudgeClient, repeats: int, dump):
         judged[item.id] = []
         for repeat in range(1, repeats + 1):
             message = build_prompt(item.question, item.facts, item.answer, new_boundary(item.answer))
-            reply = await client.call(message)
+            reply = await client.call(message, output_schema(item.facts))
             if reply.error is not None:
                 judgment = Judgment("abstain", reply.error, ())
             else:

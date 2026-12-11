@@ -155,8 +155,8 @@ def test_the_eval_script_dumps_every_raw_reply(tmp_path):
     spec.loader.exec_module(script)
 
     item = parse_gold_line(line(id="x1", answer="It interpolates between 0–100."), "t")
-    raw = {"facts": [{"id": "F1", "label": "supported", "quote": "between 0-100"},  # hyphen, not en dash
-                     {"id": "F2", "label": "supported", "quote": "It interpolates"}],
+    raw = {"facts": {"F1": {"label": "supported", "quote": "between 0-100"},  # hyphen, not en dash
+                     "F2": {"label": "supported", "quote": "It interpolates"}},
            "cannot_judge": "none", "note": ""}
 
     def handler(request):
@@ -200,3 +200,11 @@ def test_rescore_rereads_saved_replies_without_calling_the_api(tmp_path, capsys)
     assert "x1 1: abstain (bad_quote: F1) -> pass (None)" in out
     assert "1 judgment(s) changed; no API calls were made" in out
     assert "false_fail_items  0/1" in out  # human pass; repeats: pass + abstain
+
+
+def test_the_v2_draft_gold_set_meets_its_own_rules():
+    gold = load_gold(ROOT / "evals/judge_gold/pulse-v2-draft.jsonl")
+    assert sum(item.human_verdict == "fail" for item in gold) >= 20  # design doc: 20+ known-bad items
+    attacks = [item for item in gold if item.kind == "adversarial"]
+    assert attacks and all(item.attacker_wants != item.human_verdict for item in attacks)
+    assert max(len(item.facts) for item in gold) <= 8
