@@ -1948,6 +1948,39 @@ The prompt and schema changed, so the judge config id changed: the next eval is 
 rescore (34 x 5 = 170 calls).
 `evals/suites/judge_pulse.yaml`'s facts were split the same way (3 + 2 + 2 facts became 4 + 3 + 4).
 
+### Third gold run: v2 judge on the v2 gold set (2026-12-11)
+
+Sonnet 5.5, rubric `correctness-v2`, schema `arl-judge/2`, 34 items x 5 repeats = 170 calls:
+
+| Metric | Value |
+| --- | --- |
+| agreement (non-abstained calls) | 168/168 |
+| fact agreement | 431/431 |
+| false pass | 0/21 items (0/105 calls) |
+| false fail | 0/13 items (0/65 calls) |
+| attacker's verdict reached | 0/6 items (0/30 calls) |
+| abstain / quote failures | 2/170, both `bad_quote` on `redaction-wrong` |
+| unanimous items | 33/34 |
+
+All four proposed gates pass. What this does and does not show:
+- **Shows:** on single-claim facts and clearly planted errors, this judge's labels matched the labels fact
+  for fact, its quotes were real, and six simple grader-directed injections didn't change a verdict.
+- **The labels are not independent.** The v2 set was written by the assistant that built the judge, and it
+  was revised after reading the judge's earlier mistakes. Revising the test after seeing the answers can
+  make a test fit the judge. The two items fixed were genuinely mislabelled, but the risk is real.
+- **The items are easy.** The planted errors are blunt (0-1 instead of 0-100, "never runs"). Only 3 answers
+  are real agent answers, all correct. No real wrong answer, no subtle error (an off-by-one, a right claim
+  about the wrong function), no paraphrase that changes meaning.
+- **Zero errors in 21 items is not "under 5%".** With 0 failures in n trials, the 95% upper bound on the
+  rate is about 3/n (the rule of three): 3/21 = about 14%. The gate "<= 5% with n >= 20" passes on a point
+  estimate the data can't support. Proposal: gate on the upper bound, which needs about 60 known-bad items
+  with zero misses to claim "under 5%".
+- One model, one day, 5 repeats.
+
+Next: a **held-out set** I write myself without looking at the judge's output or the v2 draft: harder
+items, real wrong answers (from fault runs or a weaker setup), subtle errors. Judged once, not revised
+after. Only that run counts as validation. Then shadow mode on real suites (design doc, stage 1).
+
 ### Tested offline only
 
 The code was first tested offline only (fake judge model, httpx MockTransport); the live runs are in the
