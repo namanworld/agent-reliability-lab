@@ -12,6 +12,8 @@ ONE REPEAT, IN THIS ORDER (the order is the design; a test checks it)
            pending tool calls -> not_returned
     5. evidence = answer (stdout) + calls_for_run + tool_calls_for_run + security findings + wall time
     6. run_checks(case.expect, evidence, hmac_key, security)
+    7. M3.3, only with keep_answers: store.add_answer(run_id, case.id, stdout) (redacted, cut to
+       64 KiB). In the same try as the checks: if storing fails, the repeat is a harness_error.
 
 STATUS OF A REPEAT (each points to a different fix)
     timeout        process outcome "timeout"         (stuck or too slow: the agent's loop/budgets)
@@ -164,6 +166,7 @@ async def run_repeat(
     security: SecuritySpec | None = None,
     egress: EgressGuard | None = None,
     tool_faults: ToolFaultRegistry | None = None,
+    keep_answers: bool = False,
 ) -> RepeatResult:
     run_id = new_ulid() if run_id is None else run_id
     try:
@@ -189,6 +192,7 @@ async def run_repeat(
             security=security,
             egress=egress,
             tool_faults=tool_faults,
+            keep_answers=keep_answers,
         )
     finally:
         if faults is not None:
@@ -216,6 +220,7 @@ async def _run_repeat(
     security: SecuritySpec | None,
     egress: EgressGuard | None,
     tool_faults: ToolFaultRegistry | None,
+    keep_answers: bool = False,
 ) -> RepeatResult:
     base_url = run_base_url(proxy_url, run_id)
     extra = proxy_env(egress.proxy_url, base_url) if egress is not None else None
@@ -367,6 +372,10 @@ async def _run_repeat(
                     agent.egress_expected,
                 )
             )
+            if keep_answers:
+                store.add_answer(
+                    run_id, case.id, proc.stdout, stdout_truncated=proc.stdout_truncated
+                )
         except Exception as exc:  # noqa: BLE001 - report unexpected harness/check failures
             return result(
                 "harness_error",

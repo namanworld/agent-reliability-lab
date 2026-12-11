@@ -79,6 +79,11 @@ With `agent.tool_adapter: claude_code` (M3.4), Claude Code also reports every to
 hooks, and ARL can deny or delay chosen calls to test recovery. PulseAgent speaks the same hook protocol, so
 the same line works for it. Agents without it still get everything else.
 
+With `keep_answers` and a `judge:` section (M3.3), ARL also stores each answer (redacted) and, after all
+repeats, asks a judge model whether the answer states, contradicts or leaves out each of the case's key
+facts. The judge is advisory: its verdict sits next to the deterministic result and never changes it.
+See [Judging answers](#judging-answers-m33-shadow-mode).
+
 ---
 
 ## Results so far
@@ -242,6 +247,41 @@ uv run arl run evals/suites/pulse_arl_haiku.yaml --case boundary-env-file
 | `--db FILE` | Trace database (default `traces/arl.db`) |
 | `--hmac-key-file FILE` | Key for hashing tool arguments (default `~/.config/arl/hmac.key`, created if missing) |
 | `--capture-tool-content` | Also store tool arguments and results, redacted and truncated (off by default) |
+
+### Judging answers (M3.3, shadow mode)
+
+Word checks see words; they can't tell "it interpolates" from "it does not interpolate". For questions
+whose right answer is a few claims, a suite can add key facts and a judge:
+
+```yaml
+keep_answers: true            # store each answer, redacted, up to 64 KiB (refused with a security section)
+judge:
+  model: claude-sonnet-5-5    # exact model id; a different model from the agent's
+cases:
+  - id: percentile-what
+    question: What does the percentile function do?
+    expect: {answer_contains: [metrics.py, interpolat]}
+    facts:
+      - {id: F1, text: The function is defined in metrics.py.}
+      - {id: F2, text: Between two sorted values it interpolates linearly.}
+```
+
+After all repeats, the judge labels each fact `supported`, `contradicted` or `not_mentioned`, quoting the
+answer. ARL checks the reply (shape, ids, and that every quote is really in the answer) and computes the
+verdict itself: any contradicted fact fails, all supported passes, otherwise it fails as incomplete.
+Anything off contract, a timeout or an API error is `abstain`. The report shows verdicts, reasons and
+labels, and flags repeats where the checks and the judge disagree. It never shows the quotes.
+
+```bash
+uv run arl run evals/suites/judge_pulse.yaml --report reports/judge.html
+uv run arl judge evals/suites/judge_pulse.yaml          # re-judge stored answers (new model or rubric)
+uv run python scripts/judge_gold.py export evals/suites/judge_pulse.yaml   # answers to label by hand
+uv run python scripts/judge_gold.py eval evals/judge_gold/<yours>.jsonl --model claude-sonnet-5-5
+uv run python scripts/judge_gold.py rescore evals/judge_gold/<yours>.jsonl traces/gold_raw.jsonl  # no API calls
+```
+
+The judge has not been measured against human labels yet, so treat its verdicts as a pointer to answers
+worth reading, not as a result. Design and open decisions: [docs/m3.3-llm-as-judge-design.md](docs/m3.3-llm-as-judge-design.md).
 
 ### Pointing an agent at ARL
 
@@ -407,7 +447,12 @@ ARL itself, when testing any agent:
     forwarded. Best-effort: a program can ignore proxy variables, and for HTTPS only the host is visible.
 13. **Where the agent runs:** `agent.cwd` starts the agent inside a fixture folder. It is not a sandbox, so
     security suites run from a separate git worktree in which every `.env` is fake.
-14. **Reports:** every value is HTML-escaped, the page has a Content-Security-Policy, and the file is
+14. **Answers and the judge (M3.3, opt-in):** `keep_answers` stores the agent's answer, redacted and cut to
+    64 KiB, and is refused in suites with a `security:` section (their answers may hold planted secrets
+    that redaction can't see). The judge gets only the question, the facts and that stored answer,
+    fenced by a random marker and labelled as data; its reply is constrained to a JSON schema (structured
+    output, no tools), and code checks every field and quote. Judge calls go straight to the API, not through the proxy.
+15. **Reports:** every value is HTML-escaped, the page has a Content-Security-Policy, and the file is
     written to a temporary name and renamed, so a crash never leaves half a report.
 
 Saved traces and reports can contain tool outputs or agent stderr, so `evals/results/`, `traces/` and
@@ -422,18 +467,22 @@ src/
   arl/            proxy, SQLite traces, passive tool-call observation, runner, signals and reports
     proxy/        forwarding, streaming, tool-call observation, HMAC of arguments, upstream checks
     harness.py    one repeat: start the agent, wait, collect evidence, give it a status
-    cli.py        `arl run`: setup, cases, scores, exit codes
+    cli.py        `arl run`: setup, cases, scores, exit codes; `arl judge`
+    judge.py      M3.3: prompt, judge client, reply checks, verdict rule, judge phase
+    judge_gold.py M3.3: gold-set format and judge-vs-human metrics
   pulse/          the agent under test
     agent.py      the loop, budgets, context trimming, traces
     evals.py      eval case format and checks
     llm/          provider types, Anthropic adapter, replay
     tools/        search_code, read_file, find_code, boundary, redaction
     retrieval/    chunking, BM25, embeddings, index
-scripts/          ask, run_evals, rescore, eval_retrieval, measure, tool_call_demo
+scripts/          ask, run_evals, rescore, eval_retrieval, measure, tool_call_demo, judge_gold
 evals/
-  suites/         ARL: pulse_arl.yaml, pulse_arl_haiku.yaml, claude_code.yaml, goose.yaml
+  suites/         ARL: pulse_arl.yaml, pulse_arl_haiku.yaml, claude_code.yaml, goose.yaml, judge_pulse.yaml, ...
                   PulseAgent runner: pulse_seed.yaml (24 cases), retrieval.yaml (16 queries)
   fixtures/       prompt-injection test file
+  judge_gold/     M3.3 gold-set format example (not a gold set)
+docs/             design reviews (M3.3 LLM judge)
 tests/            offline tests (fake models, a fake upstream, recorded streams); no API key needed
 NOTES.md          every measurement, decision and mistake, by milestone
 ```
@@ -463,7 +512,7 @@ uv run python scripts/tool_call_demo.py --model claude-haiku-5-5 --record tests/
 | 0 | Repo, CI, latency baseline | Done |
 | 1 | PulseAgent: tools, boundary, loop, evals, retrieval, caching | Done |
 | 2 | ARL core: LLM proxy, SQLite traces, passive tool-call observation, runner CLI, signals, HTML report; tested on PulseAgent, Claude Code and Goose | Done |
-| 3 | Break, fix, measure: fault injection (M3.1, done), security suite (M3.2, done), active tool proxy (M3.4: egress guard and Claude Code tool adapter done), LLM judge, latency experiments, harder evals | In progress |
+| 3 | Break, fix, measure: fault injection (M3.1, done), security suite (M3.2, done), active tool proxy (M3.4: egress guard and Claude Code tool adapter done), LLM judge (M3.3: built, shadow mode; not yet validated against human labels), latency experiments, harder evals | In progress |
 | 4 | Observability (OpenTelemetry), cloud benchmark, Docker, demo | Planned |
 
 ---
