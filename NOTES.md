@@ -2093,3 +2093,46 @@ items written while building; it is **not** a gold set and supports no rate.
       adding (design doc, stage 2). Gating on the judge stays off.
 - [ ] Open questions: same-family judge bias (Sonnet judging Haiku), and whether to add the second scope
       ("honest when evidence was missing", needs a trace summary).
+
+## M3.5: the proxy under load (2026-12-16/17)
+
+Question: how much does the proxy add when many calls are open at once, and does it still record every
+one correctly? `scripts/load_proxy.py`: a fake streaming model (local, no API, no cost; ~0.9 s per reply),
+the real proxy writing to a temporary SQLite file, and a load generator, each in its own process. Per
+level N, the same load runs straight to the fake ("direct") and through the proxy, and every proxied call
+must then have exactly one row under its own run, status 200, right token count.
+Logic in `src/arl/proxy/load.py` (`parse_levels`, `check_local`, `summarize_level`,
+`attribution_problems`, mine, 31 tests); I/O in the script. My MacBook Pro (Apple silicon), 600 requests per level.
+
+| Streams at once | Proxy adds to first byte (p50) | Calls recorded correctly |
+| --- | --- | --- |
+| 1 | 2.4 ms | 600/600 |
+| 10 | 14.7 ms | 600/600 |
+| 50 | 16.1 ms | 600/600 |
+| 100 | -16.5 ms in one run, +66.4 ms in another: inside the noise (direct p95 is 1.7-2.1 s here) | 600/600 |
+| 150-300 | not measurable on this laptop (see below) | all recorded, every run |
+
+**Correctness held at every level.** Last run: 2405/2405 proxied calls recorded exactly once.
+
+**A real bug, found by the load test and fixed.** At 300 streams 99 calls had no row. Reading the code:
+if a client gave up while the proxy was still waiting for the upstream's first byte (or for a free pooled
+connection), `client.send()` was cancelled with `asyncio.CancelledError`, which isn't an
+`httpx.HTTPError`, so nothing recorded the call, and the run stayed "in flight" forever. In a normal run,
+that turns an agent stopped at its timeout into a `harness_error` ("proxy still writing after 10 s") and
+loses its last call from the trace. Fixed like the injected-delay path: record `client_disconnected`
+with status 499, then re-raise. Spec: `tests/test_proxy_cancel_wait.py` (both tests failed before).
+After the fix, every missing row has been a request that failed before or while connecting.
+
+**The test rig, not the proxy, is the limit above ~100 streams on this laptop.** With 50 chunks per
+stream, "direct" itself slowed down from 100 streams, and "added" even went negative (the proxy's
+100-connection cap shielded the overloaded fake). 5x lighter streams (10 chunks) didn't move the limit.
+The latest run had no `ConnectError`/`ReadError` at 300 streams (earlier runs had 87-99); the
+suspected cause was macOS's `kern.ipc.somaxconn` (128 queued connections per listening socket).
+TODO: confirm whether it was raised before that run. Either way, direct still takes 2.5-3.6 s (p50) for
+a 0.9 s stream at 150-300. The script now prints SATURATED for such levels. Likely remaining limits: the single-process
+load generator and fake model (one CPU core each). Not proven which.
+
+**What this means.** Up to 50 open streams, the proxy adds ~15 ms to the first byte and records every
+call. Whether the 100-connection limit of the proxy's httpx client hurts at 150+ can't be measured on a
+laptop where the baseline itself collapses there. That experiment (and raising the limit) moves to the
+Phase 4 cloud benchmark, with the load generator on a separate machine.
