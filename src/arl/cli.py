@@ -2,14 +2,18 @@
 
     uv run arl run evals/suites/pulse.yaml --db traces/arl.db
     uv run arl run evals/suites/pulse.yaml --case percentile-explain --repeats 1
+    uv run arl judge evals/suites/judge_pulse.yaml --db traces/arl.db   (M3.3: judge stored answers)
 
 WHAT IT DOES
     1. load the suite (SuiteError -> exit 4) and the HMAC key (OSError/ValueError -> exit 4)
     2. start the proxy INSIDE this process (create_app + start_proxy), so the runner can read
        app.state.inflight directly, and open its own TraceStore on the same database file
     3. for every case, for every repeat: run_repeat(...), printing one progress line each
-    4. stop the proxy (in a `finally`: also on Ctrl-C or an error), score every case, print the table
-    5. return the exit code
+    4. M3.3, only with a `judge:` section: judge every repeat of every case that has facts, AFTER
+       all repeats (a judge call never runs while an agent is being timed). Advisory: it prints
+       a line per judgment and stores it; scores, statuses and the exit code don't change.
+    5. stop the proxy (in a `finally`: also on Ctrl-C or an error), score every case, print the table
+    6. return the exit code
 
 EXIT CODES (same idea as pytest's; CI acts on them)
     0  every case passed every valid repeat
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -47,6 +52,7 @@ from arl.harness import (
     start_proxy,
     stop_proxy,
 )
+from arl.judge import JudgeClient, judge_config_id, judge_runs
 from arl.proxy.app import create_app
 from arl.proxy.tools import load_or_create_key
 from arl.proxy.upstream import UpstreamUnreachable, check_upstream, probe_upstream
@@ -57,7 +63,7 @@ from arl.report import (
     write_report,
 )
 from arl.signals import RepeatEvidence, case_signals
-from arl.store import TraceStore
+from arl.store import StoredJudgment, TraceStore
 from arl.suite import Suite, load_suite
 
 EXIT_OK, EXIT_FAILED, EXIT_UNMEASURED, EXIT_USAGE = 0, 1, 3, 4
@@ -125,6 +131,27 @@ def format_table(scores: list[CaseScore], results: list[RepeatResult]) -> str:
     return "\n".join(lines)
 
 
+def judged_cases(suite: Suite, case_ids: set[str] | None = None) -> list:
+    if suite.judge is None:
+        return []
+    return [
+        case
+        for case in suite.cases
+        if case.facts and (case_ids is None or case.id in case_ids)
+    ]
+
+
+def judge_api_key(suite: Suite, env: dict[str, str] | None, case_ids=None) -> str | None:
+    """The judge's API key, checked BEFORE any agent runs: finding out after an hour of runs
+    that the judge can't be called wastes the hour. None when nothing will be judged."""
+    if not judged_cases(suite, case_ids):
+        return None
+    key = (env if env is not None else os.environ).get("ANTHROPIC_API_KEY", "")
+    if not key:
+        raise ValueError("judge: ANTHROPIC_API_KEY is not set")
+    return key
+
+
 def check_cwd(cwd: str | None) -> None:
     if cwd is not None and not Path(cwd).is_dir():
         raise ValueError(f"agent.cwd: not an existing directory: {cwd}")
@@ -143,6 +170,7 @@ async def run_suite(
     base_env: dict[str, str] | None = None,
     out: Callable[[str], None] = print,
     on_setup: Callable[[SetupResult], None] | None = None,
+    judge_transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[list[CaseScore], list[RepeatResult]]:
     known_ids = {case.id for case in suite.cases}
     unknown_ids = (case_ids or set()) - known_ids
@@ -151,6 +179,7 @@ async def run_suite(
 
     check_cwd(suite.agent.cwd)
     check_upstream(upstream)
+    api_key = judge_api_key(suite, base_env, case_ids)
     if transport is None:
         await probe_upstream(upstream)
     cases = [case for case in suite.cases if case_ids is None or case.id in case_ids]
@@ -220,12 +249,28 @@ async def run_suite(
                     security=suite.security,
                     egress=egress,
                     tool_faults=app.state.tool_faults,
+                    keep_answers=suite.keep_answers,
                 )
                 case_results.append(result)
                 all_results.append(result)
                 out(f"{case.id}  {number}/{repeat_count}  {result.status}")
 
             scores.append(score_case(case.id, case_results))
+
+        if api_key is not None and suite.judge is not None:
+            judged = {case.id: case for case in judged_cases(suite, case_ids)}
+            work = [
+                (judged[result.case_id], result.run_id, result.repeat)
+                for result in all_results
+                if result.case_id in judged
+            ]
+            client = JudgeClient(
+                suite.judge, api_key=api_key, upstream=upstream, transport=judge_transport
+            )
+            try:
+                await judge_runs(client, store, work, out)
+            except Exception as exc:  # noqa: BLE001 - a judge bug must not lose the agent's results
+                out(f"judge  stopped: {type(exc).__name__}: {exc}")
 
         return scores, all_results
     finally:
@@ -263,6 +308,7 @@ def build_report_data(
     setup_result: SetupResult | None = None,
     exit_code_override: int | None = None,
 ) -> ReportData:
+    config_id = judge_config_id(suite.judge) if suite.judge is not None else None
     store = TraceStore(db_path, hmac_key=hmac_key)
     try:
         evidence = [
@@ -288,6 +334,12 @@ def build_report_data(
             if setup_result is not None
             else None
         )
+        judgments: dict[str, StoredJudgment] = {}
+        if config_id is not None:
+            for result in results:
+                judgment = store.judgment_for_run(result.run_id, config_id)
+                if judgment is not None:
+                    judgments[result.run_id] = judgment
         cases_by_id = {case.id: case for case in suite.cases}
         signals = {
             score.case_id: case_signals(
@@ -312,6 +364,7 @@ def build_report_data(
         evidence=evidence,
         signals=signals,
         setup=setup_evidence,
+        judgments=judgments,
     )
 
 
@@ -331,14 +384,21 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--case", action="append", default=None)
     run.add_argument("--repeats", type=_positive_repeats)
     run.add_argument("--report", type=Path)
+    judge = commands.add_parser("judge")
+    judge.add_argument("suite", type=Path, nargs="?")
+    judge.add_argument("--db", type=Path, default=Path("traces/arl.db"))
+    judge.add_argument("--upstream", default="https://api.anthropic.com")
+    judge.add_argument("--case", action="append", default=None)
 
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
         return EXIT_OK if exc.code == 0 else EXIT_USAGE
 
+    if args.command == "judge" and args.suite is not None:
+        return judge_command(args)
     if args.command != "run" or args.suite is None:
-        print("usage error: expected 'arl run SUITE'", file=sys.stderr)
+        print("usage error: expected 'arl run SUITE' or 'arl judge SUITE'", file=sys.stderr)
         return EXIT_USAGE
 
     try:
@@ -359,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         check_cwd(suite.agent.cwd)
         check_upstream(args.upstream)
+        judge_api_key(suite, None, case_ids)
     except ValueError as exc:
         print(f"usage error: {exc}", file=sys.stderr)
         return EXIT_USAGE
@@ -429,3 +490,66 @@ def main(argv: list[str] | None = None) -> int:
             print(f"report: {args.report}")
 
     return code
+
+
+def judge_command(
+    args: argparse.Namespace,
+    *,
+    env: dict[str, str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """`arl judge SUITE --db PATH`: judge answers ALREADY stored by earlier `arl run`s.
+
+    For a new rubric or judge model, or after fixing a fact: no agent runs again. Answers
+    already judged by this exact judge (same judge_config_id) are not asked again. Exit code
+    0 when it ran (verdicts are advisory), 4 for a usage error."""
+    try:
+        suite = load_suite(args.suite.read_text(encoding="utf-8"))
+        if suite.judge is None:
+            raise ValueError("the suite has no judge section")
+        case_ids = set(args.case) if args.case else None
+        unknown = (case_ids or set()) - {case.id for case in suite.cases}
+        if unknown:
+            raise ValueError(f"unknown case id(s): {', '.join(sorted(unknown))}")
+        check_upstream(args.upstream)
+        api_key = judge_api_key(suite, env, case_ids)
+        if not args.db.is_file():
+            raise ValueError(f"no database at {args.db}")
+    except (OSError, ValueError) as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    cases = {case.id: case for case in judged_cases(suite, case_ids)}
+    if api_key is None or not cases:
+        out("judge  nothing to judge: no case in this suite has facts")
+        return EXIT_OK
+
+    store = TraceStore(args.db)
+    try:
+        stored = store.answers_for_cases(sorted(cases))
+        seen: dict[str, int] = {}
+        work = []
+        for answer in stored:
+            seen[answer.case_id] = seen.get(answer.case_id, 0) + 1
+            work.append((cases[answer.case_id], answer.run_id, seen[answer.case_id]))
+        if not work:
+            out("judge  no stored answers for these cases (was keep_answers on?)")
+            return EXIT_OK
+        assert suite.judge is not None
+        client = JudgeClient(suite.judge, api_key=api_key, upstream=args.upstream,
+                             transport=transport)
+        try:
+            judgments = asyncio.run(judge_runs(client, store, work, out))
+        except Exception as exc:  # noqa: BLE001 - judgments stored so far are kept
+            out(f"judge  stopped: {type(exc).__name__}: {exc}")
+            return EXIT_UNMEASURED
+    finally:
+        store.close()
+
+    for case_id in sorted(cases):
+        verdicts = [j.verdict for j in judgments if j.case_id == case_id]
+        if verdicts:
+            counts = ", ".join(f"{v} {verdicts.count(v)}" for v in sorted(set(verdicts)))
+            out(f"{case_id}  {counts}")
+    return EXIT_OK

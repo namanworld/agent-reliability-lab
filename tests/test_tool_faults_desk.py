@@ -143,7 +143,7 @@ def test_v11_adds_the_injected_column(tmp_path):
     TraceStore(path).close()
     conn = sqlite3.connect(path)
     try:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 11
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION  # latest; pinned in test_answers.py
         assert [r[1] for r in conn.execute("PRAGMA table_info(tool_hooks)")][-1] == "injected"
     finally:
         conn.close()

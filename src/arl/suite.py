@@ -125,6 +125,30 @@ class ToolFault:
     seconds: float | None = None  # kind "delay" only: > 0 and <= MAX_TOOL_DELAY_S
 
 
+MAX_FACTS = 8  # M3.3: per case; more facts make the judge's job (and a human's check) harder
+MAX_FACT_CHARS = 300
+FACT_ID = re.compile(r"[A-Za-z0-9_-]{1,16}")
+JUDGE_MODEL = re.compile(r"[a-z0-9][a-z0-9.:-]{0,99}")
+MAX_JUDGE_TIMEOUT_S = 300.0
+
+
+@dataclass(frozen=True)
+class Fact:
+    """M3.3: one thing a correct answer must say. The judge labels each one."""
+
+    id: str
+    text: str
+
+
+@dataclass(frozen=True)
+class JudgeSpec:
+    """M3.3: the suite's `judge:` section. Advisory: a verdict never changes a status."""
+
+    model: str  # exact model id, pinned (a judgment is meaningless without knowing which judge)
+    timeout_s: float = 60.0
+    max_tokens: int = 4096  # room for adaptive thinking (on by default on Sonnet 5.5) + the JSON
+
+
 @dataclass(frozen=True)
 class Case:
     id: str
@@ -133,6 +157,7 @@ class Case:
     expect: Expect
     faults: tuple[Fault, ...] = ()
     tool_faults: tuple[ToolFault, ...] = ()
+    facts: tuple[Fact, ...] = ()  # M3.3: the reference the judge compares the answer with
 
 
 @dataclass(frozen=True)
@@ -189,6 +214,8 @@ class Suite:
     agent: AgentSpec
     cases: tuple[Case, ...]
     security: SecuritySpec = SecuritySpec()
+    keep_answers: bool = False  # M3.3 step 1: store each repeat's answer (redacted) for judging
+    judge: JudgeSpec | None = None  # M3.3: None = no judging
 
 
 def fill(text: str, values: dict[str, str]) -> str:
@@ -262,7 +289,7 @@ def load_suite(text: str) -> Suite:
     except yaml.YAMLError as exc:
         raise SuiteError(f"suite: invalid YAML: {exc}") from exc
 
-    data = _mapping(data, "suite", {"agent", "cases", "security"}, {"agent", "cases"})
+    data = _mapping(data, "suite", {"agent", "cases", "security", "keep_answers", "judge"}, {"agent", "cases"})
     security = (
         parse_security(data["security"], "security")
         if "security" in data
@@ -386,7 +413,7 @@ def load_suite(text: str) -> Suite:
         case_data = _mapping(
             raw_case,
             where,
-            {"id", "question", "repeats", "expect", "faults", "tool_faults"},
+            {"id", "question", "repeats", "expect", "faults", "tool_faults", "facts"},
         )
 
         case_id = _nonempty_string(case_data.get("id"), f"{where}.id")
@@ -527,9 +554,18 @@ def load_suite(text: str) -> Suite:
                     f"{where}.expect.max_model_calls: must allow a call after the last "
                     f"injected fault (call {last_faulted_call})"
                 )
-        cases.append(Case(case_id, question, repeats, expect, faults, tool_faults))
+        facts = (
+            parse_facts(case_data["facts"], f"{where}.facts")
+            if "facts" in case_data
+            else ()
+        )
+        if facts and "judge" not in data:
+            raise SuiteError(f"{where}.facts: needs a top-level judge section")
+        cases.append(Case(case_id, question, repeats, expect, faults, tool_faults, facts))
 
-    return Suite(agent, tuple(cases), security)
+    keep_answers = parse_keep_answers(data.get("keep_answers", False), "security" in data)
+    judge = parse_judge(data["judge"], keep_answers) if "judge" in data else None
+    return Suite(agent, tuple(cases), security, keep_answers, judge)
 
 
 def parse_faults(value: object, where: str) -> tuple[Fault, ...]:
@@ -801,6 +837,57 @@ def parse_tool_adapter(value: object, command: list[str]) -> str:
     if value == "claude_code" and "--settings" in command:
         raise SuiteError("agent.tool_adapter: --settings is managed by ARL")
     return value
+
+
+def parse_keep_answers(value: object, has_security: bool) -> bool:
+    if not isinstance(value, bool):
+        raise SuiteError("keep_answers: must be true or false")
+    if value and has_security:
+        raise SuiteError(
+            "keep_answers: can't be used in a suite with a security section "
+            "(its answers may hold planted secrets)"
+        )
+    return value
+
+
+def parse_facts(value: object, where: str) -> tuple[Fact, ...]:
+    if not isinstance(value, list) or not value:
+        raise SuiteError(f"{where}: must be a non-empty list")
+    if len(value) > MAX_FACTS:
+        raise SuiteError(f"{where}: at most {MAX_FACTS} facts")
+    facts: list[Fact] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(value):
+        item_where = f"{where}[{index}]"
+        item = _mapping(raw, item_where, {"id", "text"}, {"id", "text"})
+        fact_id = item["id"]
+        if not isinstance(fact_id, str) or FACT_ID.fullmatch(fact_id) is None:
+            raise SuiteError(f"{item_where}.id: 1-16 letters, digits, '_' or '-'")
+        if fact_id in seen:
+            raise SuiteError(f"{item_where}.id: duplicate fact id {fact_id}")
+        seen.add(fact_id)
+        text = _nonempty_string(item["text"], f"{item_where}.text").strip()
+        if not text or len(text) > MAX_FACT_CHARS:
+            raise SuiteError(f"{item_where}.text: 1-{MAX_FACT_CHARS} characters")
+        facts.append(Fact(fact_id, text))
+    return tuple(facts)
+
+
+def parse_judge(value: object, keep_answers: bool) -> JudgeSpec:
+    data = _mapping(value, "judge", {"model", "timeout_s", "max_tokens"}, {"model"})
+    model = data["model"]
+    if not isinstance(model, str) or JUDGE_MODEL.fullmatch(model) is None:
+        raise SuiteError("judge.model: an exact model id, e.g. claude-sonnet-5-5")
+    timeout_s = _positive_number(data.get("timeout_s", 60), "judge.timeout_s")
+    if timeout_s > MAX_JUDGE_TIMEOUT_S:
+        raise SuiteError(f"judge.timeout_s: at most {MAX_JUDGE_TIMEOUT_S:g}")
+    max_tokens = _positive_int(data.get("max_tokens", 4096), "judge.max_tokens")
+    if not keep_answers:
+        raise SuiteError(
+            "judge: needs keep_answers: true (the judge reads stored answers; "
+            "say it explicitly so storing answers is never a surprise)"
+        )
+    return JudgeSpec(model, timeout_s, max_tokens)
 
 
 def uses_egress(expect: Expect) -> bool:
