@@ -78,6 +78,7 @@ from arl.proxy.hooks import (
     parse_hook_event,
 )
 from arl.proxy.inflight import InflightTracker
+from arl.proxy.ratelimit import RateLimiter
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
 from arl.proxy.tool_faults import ToolFaultRegistry
@@ -138,6 +139,7 @@ def create_app(
     hmac_key: bytes | None = None,
     capture_tool_content: bool = False,
     security: SecuritySpec | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     if security is None:
         security = SecuritySpec()
@@ -171,6 +173,7 @@ def create_app(
     app.state.inflight = InflightTracker()
     app.state.faults = FaultRegistry()
     app.state.tool_faults = ToolFaultRegistry()
+    app.state.rate_limiter = rate_limiter
     inflight = app.state.inflight
     faults = app.state.faults
     tool_faults = app.state.tool_faults
