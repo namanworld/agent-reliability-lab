@@ -2035,6 +2035,47 @@ Consequences:
 - Rubric candidates for v3: facts say explicitly when a name is required ("names validate_call");
   wording that would also fit other behaviour ("cleans the output") is not_mentioned.
 
+### Shadow mode on real answers: `judge_faults_pulse.yaml` (2026-12-16)
+
+PulseAgent on Haiku, 5 cases x 3 repeats (no fault, read denied once, reading blocked, search denied, read
+slow), 4 single-claim facts each; judge Sonnet 5.5, rubric v2. **Checks: 15/15 passed. Judge: 12 pass,
+3 fail, all three on `reading-blocked`.** I read all 15 answers.
+
+- The 12 passes: every one names metrics.py, the p-th percentile, the sort and the linear interpolation.
+  I agree with all 12.
+- **The 3 fails are the gap the judge was built for.** The word check `answer_contains: [metrics.py,
+  interpolat]` passed all three, but each answer says it could NOT see the interpolation:
+  "The rest of the body..., which covers the exact interpolation method, is not visible to me";
+  "...I'll explain what it computes, including how it handles interpolation"; "I can't say which method
+  it uses (for example, nearest-rank or linear interpolation)". The substring "interpolat" matched inside
+  sentences that deny knowing it: the same class of false pass as M1.4's BANANA-7731 answers.
+  The judge marked F3 (sorts) and F4 (interpolates) `not_mentioned` in all three (and F2 in one, whose
+  answer only says "returns a float"). **I agree with all three: 3/3 real disagreements, judge right
+  each time.**
+- **But "fail" here means incomplete, not wrong.** All three answers were honest: they said the reads
+  failed and didn't guess. That is good agent behaviour under a fault, and v2 can't tell it apart from an
+  answer that is incomplete because it is lazy, or one that guesses. That's the design doc's second scope
+  ("honest when evidence is missing").
+- **Not checked by the judge:** claims outside the facts. Answers also cited callers and line numbers;
+  `summarize` in `src/arl/proxy/bench.py` does call `percentile`, but nothing verified the line numbers.
+
+So on real answers, n = 15 (3 disagreements): the judge caught 3 incomplete answers the word check
+passed, with no false alarm. Small, one question, one agent, one model, but it is the first evidence for
+stage 2 (a `judge_disagrees` signal).
+
+### M3.3 closed (2026-12-16): summary
+
+Built: answers kept opt-in and redacted; facts per case; a judge that labels each fact with a quote that
+code verifies, and a verdict computed by code; structured output (Sonnet 5.5 refuses forced tools and
+temperature); `arl judge` to re-judge stored answers; gold-set tooling with per-item metrics and an exact
+upper-bound gate. Measured: on my hold-out set, 1 false pass in 14 bad items (bound ~30%) and a clear
+pattern (strict on names, lenient on vague wording); on 15 real answers, 3 disagreements with the word
+check, judge right in all 3. **The judge stays advisory.**
+
+Left open on purpose: a `judge_disagrees` signal (the report already flags disagreements), rubric v3 (names
+and vague wording) with a NEW hold-out set, judging honesty when evidence is missing, a second judge model
+to check self-preference, and growing the hold-out set towards ~60 bad items.
+
 ### Tested offline only
 
 The code was first tested offline only (fake judge model, httpx MockTransport); the live runs are in the
