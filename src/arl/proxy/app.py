@@ -343,6 +343,14 @@ def create_app(
                 content=body,
             )
             response = await client.send(upstream_request, stream=True)
+        except asyncio.CancelledError:
+            recorder.outcome = "client_disconnected"
+            keep(
+                recorder,
+                status=499,
+                total_ms=(time.perf_counter() - t0) * 1000,
+            )
+            raise
         except httpx.HTTPError as exc:
             recorder.outcome = "upstream_error"
             keep(
@@ -365,6 +373,14 @@ def create_app(
         if not stream or response.status_code >= 400:
             try:
                 content = await response.aread()
+            except asyncio.CancelledError:
+                recorder.outcome = "client_disconnected"
+                keep(
+                    recorder,
+                    status=499,
+                    total_ms=(time.perf_counter() - t0) * 1000,
+                )
+                raise
             except httpx.HTTPError as exc:
                 recorder.outcome = "upstream_error"
                 keep(
@@ -439,6 +455,14 @@ def create_app(
                             recorder.on_event(event, elapsed_ms)
                     except Exception:
                         logger.exception("Final SSE observation failed")
+            except asyncio.CancelledError:
+                recorder.outcome = "client_disconnected"
+                keep(
+                    recorder,
+                    status=499,
+                    total_ms=(time.perf_counter() - t0) * 1000,
+                )
+                raise
             except httpx.HTTPError as exc:
                 relay_error = type(exc).__name__
                 recorder.outcome = "upstream_error"
