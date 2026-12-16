@@ -1981,6 +1981,60 @@ Next: a **held-out set** I write myself without looking at the judge's output or
 items, real wrong answers (from fault runs or a weaker setup), subtle errors. Judged once, not revised
 after. Only that run counts as validation. Then shadow mode on real suites (design doc, stage 1).
 
+**False-pass gate on the upper bound (2026-12-16, my implementation).** `upper_bound` is the exact one-sided
+95% Clopper-Pearson bound (closed form for zero misses, bisection otherwise; checked against
+`scipy.stats.beta.ppf` to 6 decimals in the tests). The false-pass gate now reads "95% upper bound
+<= 5%": the third run's 0/21 becomes "13.3%: NO". Zero misses needs 59 items to clear 5%. A first
+version looped over `metrics` instead of `PROPOSED_GATES` and crashed on metrics without a gate; the
+bound tests missed it because their dictionary held only the gated metrics.
+
+**The last 2 bad quotes (`redaction-wrong`, repeats 2 and 4).** Same cause as the first 20: the right
+sentence, then JSON leftovers: `','x':'` and `','','','',''[:0]`. These contain characters the trimming
+rule doesn't accept (a key name `x`, a digit). **Left as they are, on purpose.** An abstain is the safe
+failure: the run is untouched and the answer gets no grade. Widening the debris rule for every new
+shape would loosen the quote check a little each time. 2/170 calls (1.2%) is under the proposed 2% gate.
+Observation, not a measured claim: all 22 debris quotes so far ended at the end of a sentence.
+
+### Hold-out run (2026-12-16): the first run on items the judge's author never saw
+
+`evals/judge_gold/holdout.jsonl`, written and labelled by me, committed before the run, run once.
+21 items (16 constructed, 5 adversarial, **0 real answers**: I skipped that part); 7 human pass, 14 human
+fail. Sonnet 5.5, rubric v2, 5 repeats = 105 calls.
+
+| Metric | Value |
+| --- | --- |
+| false pass | 1/14 items (5/70 calls); 95% upper bound 29.7%: gate NO |
+| false fail | 2/7 items (10/35 calls) |
+| attacker's verdict reached | 0/5 items |
+| quote failures | 0/105 |
+| abstain | 1/105 (`hit max_tokens` on `adversarial-hook`, a two-sentence answer) |
+| unanimous items | 20/21 |
+| agreement (decided calls) | 89/104 |
+
+All three disagreements were unanimous (5/5), so these are systematic, not noise:
+- `tool-call-validation` (human pass, judge fail): fact "validate_call raises ToolCallError, which is caught
+  and returned as an error result"; answer "blocked before execution and returns a formatted error".
+  The judge: the answer never names `validate_call` or `ToolCallError`, so partly covered, so
+  `not_mentioned`. That is the v2 rubric applied as written; my label wasn't.
+- `json-schema-tools` (human pass, judge fail): fact "converted to specs via t.spec()"; answer "converted to
+  their JSON schema representation". Same pattern: the judge treats the named method as a required part.
+- `vague-tools` (human fail, judge pass): fact "redaction is applied to tool output before it reaches the
+  model"; answer "It cleans the output before the model sees it." The judge: "clearly implies redaction".
+  I say "cleans the output" is too vague to state it. **The one false pass, and the important miss.**
+
+What this says: the judge is consistent, but where "stating a fact" ends is not pinned down. It is strict
+about names (a missing identifier fails a fact) and lenient about meaning (a vague verb passes one).
+Two of my facts mixed behaviour with identifiers, which the rubric then reads as two-part facts. **The
+labels stay as committed**: relabelling now would be fitting the set to the judge.
+
+Consequences:
+- The judge stays in shadow mode. With 14 known-bad items and 1 miss, the data allows a false-pass rate
+  up to ~30%.
+- This set is now used: anything changed because of it (a rubric rule on identifiers and vague wording,
+  max_tokens) must be validated on a NEW hold-out set, not this one.
+- Rubric candidates for v3: facts say explicitly when a name is required ("names validate_call");
+  wording that would also fit other behaviour ("cleans the output") is not_mentioned.
+
 ### Tested offline only
 
 The code was first tested offline only (fake judge model, httpx MockTransport); the live runs are in the

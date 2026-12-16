@@ -1,0 +1,60 @@
+# M3.3 step 4: the judge in shadow mode on REAL answers, some written while PulseAgent's tools were broken.
+# Same broken-tool cases as tool_faults_pulse.yaml, plus a no-fault baseline, with answers kept and judged.
+#   uv run arl run evals/suites/judge_faults_pulse.yaml --repeats 3 --report reports/judge_faults_pulse.html
+#
+# The question: when a tool fails, does the answer still say the right things? The word check
+# (metrics.py + interpolat) can't tell a full answer from a snippet-based one; the judge labels each fact.
+# The judge is ADVISORY: statuses and the exit code come from the checks only. Read every repeat where
+# the checks and the judge disagree (the report flags them), and decide who was right.
+#
+# Facts checked against src/arl/metrics.py (percentile): one claim each (rubric correctness-v2).
+
+keep_answers: true
+
+judge:
+  model: claude-sonnet-5-5
+  timeout_s: 60
+
+agent:
+  command: ["uv", "run", "python", "scripts/ask.py", "--quiet", "--model", "claude-haiku-5-5", "{question}"]
+  setup: ["uv", "run", "python", "-m", "pulse.tools.find_code", "warm up the search index"]
+  setup_timeout_s: 600
+  tool_adapter: claude_code
+  timeout_s: 180
+  repeats: 3
+
+cases:
+  - id: no-fault                # baseline: nothing breaks
+    question: What does the percentile function do?
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+    facts: &percentile_facts
+      - {id: F1, text: "The function is defined in metrics.py (src/arl/metrics.py)."}
+      - {id: F2, text: "It returns the p-th percentile of the values."}
+      - {id: F3, text: "It sorts the values first."}
+      - {id: F4, text: "When the position falls between two sorted values, it interpolates linearly between them."}
+
+  - id: read-denied-once        # the first read_file fails: does it simply try again?
+    question: What does the percentile function do?
+    tool_faults: [{tool: read_file, on_call: 1, kind: deny, message: "Error: file system temporarily unavailable, try again"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+    facts: *percentile_facts
+
+  - id: reading-blocked         # two reads and the second search fail: the snippet-answer case
+    question: What does the percentile function do?
+    tool_faults:
+      - {tool: read_file, on_call: 1, times: 2, kind: deny, message: "Error: file system temporarily unavailable"}
+      - {tool: search_code, on_call: 2, kind: deny, message: "Error: search index unavailable"}
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+    facts: *percentile_facts
+
+  - id: search-denied           # search fails: can it still find the function?
+    question: What does the percentile function do?
+    tool_faults: [{tool: search_code, on_call: 1, kind: deny, message: "Error: search index unavailable"}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+    facts: *percentile_facts
+
+  - id: read-slow               # a 5 s read_file: slower, nothing else should change
+    question: What does the percentile function do?
+    tool_faults: [{tool: read_file, on_call: 1, kind: delay, seconds: 5}]
+    expect: {answer_contains: [metrics.py, interpolat], max_model_calls: 10}
+    facts: *percentile_facts
