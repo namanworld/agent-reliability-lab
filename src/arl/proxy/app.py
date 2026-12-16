@@ -455,14 +455,6 @@ def create_app(
                             recorder.on_event(event, elapsed_ms)
                     except Exception:
                         logger.exception("Final SSE observation failed")
-            except asyncio.CancelledError:
-                recorder.outcome = "client_disconnected"
-                keep(
-                    recorder,
-                    status=499,
-                    total_ms=(time.perf_counter() - t0) * 1000,
-                )
-                raise
             except httpx.HTTPError as exc:
                 relay_error = type(exc).__name__
                 recorder.outcome = "upstream_error"
