@@ -1,11 +1,12 @@
 """M3.5: load-test the proxy. Many streams at once, locally, for free.
 
     uv run python scripts/load_proxy.py                          # levels 1,10,50,100,200; 200 requests each
+    uv run python scripts/load_proxy.py --chunks 50 --chunk-delay-ms 20   # the first runs' heavier stream
     uv run python scripts/load_proxy.py --levels 1,50,100,150,200,300 --requests 600
 
 WHAT RUNS (all on 127.0.0.1; no API key, no cost, nothing leaves the machine)
     fake upstream  :8792   its own process; streams a fake Claude reply: --deltas text deltas in
-                           --chunks network chunks, --chunk-delay-ms apart (default 50 x 20 ms ~ 1 s,
+                           --chunks network chunks, --chunk-delay-ms apart (default 10 x 100 ms ~ 0.9 s,
                            so streams stay open long enough to overlap, like real replies)
     proxy          :8793   its own process; the real ARL proxy, recording to a TEMPORARY SQLite file
     this script            the load generator: for each level N, sends --requests requests with N in
@@ -22,6 +23,17 @@ WHAT IT REPORTS, per level and path
     proxy's added first-byte p50 (proxy minus direct at the same level).
 Then the correctness check: every proxied run id must have exactly one row in `calls`, status 200,
 with the token count the fake sent (arl.proxy.load.attribution_problems).
+
+IS THE RIG ITSELF THE BOTTLENECK? (first runs, 2026-12-16)
+With 50 chunks per stream, the "direct" baseline itself slowed down above ~100 streams (p95 up to
+5 s, dropped connections), so "added" stopped measuring the proxy: it even went negative, because the
+proxy's 100-connection cap protected the overloaded fake. Fewer, larger chunks (the new default) cut
+the work per stream 5x. Each level now prints a SATURATED warning when direct's full-stream p50 is more
+than 25% over the stream's own length: at those levels, read "added" as unreliable.
+
+MISSING ROWS, SPLIT BY WHAT THE CLIENT SAW
+A request that failed before reaching the proxy (ConnectError) has nothing to record. One whose client
+got a full 200 response but has no row is a recording bug. The report says which is which.
 
 KNOWN LIMITS TO WATCH FOR (hypotheses, not results)
 - The proxy's httpx client keeps at most 100 connections to the upstream by default; above 100 open
@@ -41,6 +53,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -147,6 +160,9 @@ async def one_request(client: httpx.AsyncClient, url: str) -> Sample:
         return Sample(False, error=f"OSError {exc.errno}")
 
 
+SATURATION = 1.25  # direct full-stream p50 above stream length x this: the rig, not the proxy, is slow
+
+
 async def run_level(
     level: int, requests: int, urls: list[str], timeout_s: float
 ) -> tuple[list[Sample], float]:
@@ -194,8 +210,8 @@ def main() -> int:
     parser.add_argument("--levels", default=",".join(map(str, DEFAULT_LEVELS)))
     parser.add_argument("--requests", type=int, default=200, help="requests per level and path")
     parser.add_argument("--deltas", type=int, default=50)
-    parser.add_argument("--chunks", type=int, default=50)
-    parser.add_argument("--chunk-delay-ms", type=float, default=20.0)
+    parser.add_argument("--chunks", type=int, default=10)
+    parser.add_argument("--chunk-delay-ms", type=float, default=100.0)
     parser.add_argument("--timeout-s", type=float, default=60.0)
     args = parser.parse_args()
 
@@ -219,6 +235,9 @@ def main() -> int:
         ctx.Process(target=run_proxy, args=(str(db_path),), daemon=True),
     ]
     expected: dict[str, int] = {}
+    outcomes: dict[str, Sample] = {}  # proxied run id -> what the client saw
+    stream_ms = (args.chunks - 1) * args.chunk_delay_ms
+    saturated: list[int] = []
     try:
         for child in children:
             child.start()
@@ -244,12 +263,17 @@ def main() -> int:
             expected.update({r: args.deltas for r in run_ids})
             proxy_urls = [f"{PROXY_URL}/runs/{r}/v1/messages" for r in run_ids]
             proxied, proxy_wall = asyncio.run(run_level(level, args.requests, proxy_urls, args.timeout_s))
+            outcomes.update(zip(run_ids, proxied, strict=True))
 
             d = summarize_level(level, direct, direct_wall)
             p = summarize_level(level, proxied, proxy_wall)
             added = None if d.ttfb_p50 is None or p.ttfb_p50 is None else p.ttfb_p50 - d.ttfb_p50
             print_row("direct", d, None)
             print_row("proxy", p, added)
+            if stream_ms > 0 and d.total_p50 is not None and d.total_p50 > SATURATION * stream_ms:
+                saturated.append(level)
+                print(f"{'':>6} SATURATED: direct full p50 {d.total_p50:.0f} ms vs a {stream_ms:.0f} ms "
+                      "stream; 'added' at this level is not the proxy's")
     finally:
         for child in children:
             child.terminate()
@@ -263,13 +287,25 @@ def main() -> int:
         conn.close()
     problems = attribution_problems(expected, rows)
     print(f"\ncorrectness: {len(expected)} proxied calls sent, {len(rows)} rows in calls")
-    if problems:
-        print(f"  {len(problems)} problem(s), first 20:")
-        for problem in problems[:20]:
-            print(f"  {problem}")
-        return 1
-    print("  every call recorded exactly once, under its own run, status 200, right token count")
-    return 0
+    if saturated:
+        print(f"  note: the rig was saturated at levels {saturated}")
+    if not problems:
+        print("  every call recorded exactly once, under its own run, status 200, right token count")
+        return 0
+
+    missing = [p.removeprefix("missing: ") for p in problems if p.startswith("missing: ")]
+    after_ok = [r for r in missing if outcomes.get(r, Sample(False)).ok]
+    after_error = Counter(outcomes[r].error or "unknown" for r in missing if r in outcomes and not outcomes[r].ok)
+    other = [p for p in problems if not p.startswith("missing: ")]
+    print(f"  {len(problems)} problem(s):")
+    if after_error:
+        kinds = ", ".join(f"{k} x{v}" for k, v in sorted(after_error.items()))
+        print(f"  missing after a client error ({kinds}): the proxy may never have seen these")
+    if after_ok:
+        print(f"  missing although the client got a full 200 response: {len(after_ok)}  <- recording bug")
+    for problem in other[:20]:
+        print(f"  {problem}")
+    return 1
 
 
 if __name__ == "__main__":
