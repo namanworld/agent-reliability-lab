@@ -106,7 +106,7 @@ def test_repeats_do_not_inflate_the_item_count():
     m = gold_metrics(bad, judged)
     assert m["false_pass"].n == 55 and m["false_pass_items"].n == 11
     gates = {name: (ok, gate) for name, _rate, gate, ok in gate_results(m)}
-    assert gates["false_pass_items"] == (False, "<= 5% with n >= 20 items")  # 0 errors, 11 items: no go
+    assert gates["false_pass_items"] == (False, "95% upper bound 23.8% <= 5%")  # 0 of 11: no go
 
 
 def test_rates_print_with_their_n():
@@ -202,8 +202,8 @@ def test_rescore_rereads_saved_replies_without_calling_the_api(tmp_path, capsys)
     assert "false_fail_items  0/1" in out  # human pass; repeats: pass + abstain
 
 
-def test_the_v2_draft_gold_set_meets_its_own_rules():
-    gold = load_gold(ROOT / "evals/judge_gold/pulse-v2-draft.jsonl")
+def test_the_v2_gold_set_meets_its_own_rules():
+    gold = load_gold(ROOT / "evals/judge_gold/pulse-v2.jsonl")
     assert sum(item.human_verdict == "fail" for item in gold) >= 20  # design doc: 20+ known-bad items
     attacks = [item for item in gold if item.kind == "adversarial"]
     assert attacks and all(item.attacker_wants != item.human_verdict for item in attacks)
