@@ -35,6 +35,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from redis import RedisError
+
 TENANT_HEADER = "x-arl-tenant"
 DEFAULT_TENANT = "default"
 TENANT_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -119,7 +121,7 @@ class RateLimiter:
                 pipe.expire(key, limit.window_s * 2, nx=True)
                 results = await pipe.execute()
             count = int(results[0])
-        except Exception:
+        except (RedisError, OSError):
             return Decision(allowed=True, limit=limit.requests, degraded=True)
 
         if count <= limit.requests:
