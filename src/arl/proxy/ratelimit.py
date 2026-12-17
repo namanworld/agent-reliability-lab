@@ -139,3 +139,46 @@ class RateLimiter:
             remaining=0,
             retry_after_s=retry_after_s,
         )
+
+# --- Configuration: turning --rate-limit flags into `limits` (Phase 4) --------------------------
+# Format: TEAM=REQUESTS[/WINDOW_S], e.g. "acme=60/60", "acme=60" (window 60 s), "*=600/60".
+# Spec: tests/test_ratelimit_config.py.
+
+DIGITS = re.compile(r"[0-9]+")  # plain ASCII digits only; int() alone accepts " 5", "+5", "1_000", "٥"
+MAX_REQUESTS = 1_000_000
+MAX_WINDOW_S = 86_400  # one day
+
+
+def _parse_bound_int(text: str, upper: int, label: str, spec: str) -> int:
+    if DIGITS.fullmatch(text) is None:
+        raise ValueError(f"invalid {label} in {spec!r}: {text!r}")
+    value = int(text)
+    if not 1 <= value <= upper:
+        raise ValueError(f"{label} out of range 1..{upper} in {spec!r}: {value}")
+    return value
+
+
+def parse_rate_limit(spec: str) -> tuple[str, Limit]:
+    """Parse one flag, e.g. "acme=60/60" -> ("acme", Limit(60, 60)). ValueError for anything else,
+    and every message includes `spec` (repr) so the user sees which flag was wrong."""
+    team, sep, rest = spec.partition("=")
+    if not sep:
+        raise ValueError(f"invalid rate limit {spec!r}: expected TEAM=REQUESTS[/WINDOW_S]")
+    if team != "*" and not valid_tenant(team):
+        raise ValueError(f"invalid team name in {spec!r}: {team!r}")
+
+    req_text, slash, win_text = rest.partition("/")
+    requests = _parse_bound_int(req_text, MAX_REQUESTS, "requests", spec)
+    window_s = _parse_bound_int(win_text, MAX_WINDOW_S, "window_s", spec) if slash else 60
+    return team, Limit(requests, window_s)
+
+
+def parse_rate_limits(specs: list[str]) -> dict[str, Limit]:
+    """Many flags -> the dict RateLimiter takes. [] -> {}."""
+    limits: dict[str, Limit] = {}
+    for spec in specs:
+        team, limit = parse_rate_limit(spec)
+        if team in limits:
+            raise ValueError(f"duplicate rate limit for team {team!r}")
+        limits[team] = limit
+    return limits

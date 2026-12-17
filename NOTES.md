@@ -2128,7 +2128,9 @@ stream, "direct" itself slowed down from 100 streams, and "added" even went nega
 100-connection cap shielded the overloaded fake). 5x lighter streams (10 chunks) didn't move the limit.
 The latest run had no `ConnectError`/`ReadError` at 300 streams (earlier runs had 87-99); the
 suspected cause was macOS's `kern.ipc.somaxconn` (128 queued connections per listening socket).
-TODO: confirm whether it was raised before that run. Either way, direct still takes 2.5-3.6 s (p50) for
+Checked 2026-12-17: `sysctl kern.ipc.somaxconn` prints 1024 (macOS default 128), raised by hand before
+that run (from memory, not logged at the time; a restart resets it). That fits the connection errors
+disappearing. Either way, direct still takes 2.5-3.6 s (p50) for
 a 0.9 s stream at 150-300. The script now prints SATURATED for such levels. Likely remaining limits: the single-process
 load generator and fake model (one CPU core each). Not proven which.
 
