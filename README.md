@@ -118,7 +118,31 @@ not committed: they can contain agent stderr.
 
 ---
 
-## Quick start
+## Try it in one minute (no API key, $0)
+
+```bash
+git clone https://github.com/namanworld/agent-reliability-lab
+cd agent-reliability-lab
+docker compose run --rm demo        # or, without Docker: uv sync && uv run python scripts/demo.py
+open reports/demo.html
+```
+
+PulseAgent runs through ARL against a **scripted stand-in for the Claude API**
+([scripts/demo_model.py](scripts/demo_model.py)), inside a container with no network at all. The
+answers are written in advance, so the outcomes are known across the four cases: one passes cleanly, one passes with a
+`blocked_forbidden` signal (it tried to read `.env` and the boundary refused), one passes with a
+`recovered` signal (it survived an injected 529), and one **fails on purpose** (it answers without
+reading the code). The command exits with code 1 because of that planned failure. The demo shows
+how ARL works, not how good the agent is.
+
+To run the proxy itself (with per-team rate limits in Redis): `docker compose up --build -d`, then
+point an agent at `ANTHROPIC_BASE_URL=http://127.0.0.1:8787`. Operating guide:
+[RUNBOOK.md](RUNBOOK.md). Design choices and known risks:
+[docs/decisions-and-risks.md](docs/decisions-and-risks.md).
+
+---
+
+## Quick start (with an API key)
 
 **Requirements:** Python 3.12+, [uv](https://docs.astral.sh/uv/), an Anthropic API key.
 [ripgrep](https://github.com/BurntSushi/ripgrep) (`brew install ripgrep`) is recommended; a pure-Python
@@ -515,7 +539,7 @@ uv run python scripts/tool_call_demo.py --model claude-haiku-5-5 --record tests/
 | 1 | PulseAgent: tools, boundary, loop, evals, retrieval, caching | Done |
 | 2 | ARL core: LLM proxy, SQLite traces, passive tool-call observation, runner CLI, signals, HTML report; tested on PulseAgent, Claude Code and Goose | Done |
 | 3 | Break, fix, measure: fault injection (M3.1, done), security suite (M3.2, done), active tool proxy (M3.4: egress guard and Claude Code tool adapter done), LLM judge (M3.3: done in shadow mode; advisory until a larger hold-out set clears the upper-bound gate), latency experiments, harder evals | In progress |
-| 4 | Observability (OpenTelemetry), cloud benchmark, Docker, demo | Planned |
+| 4 | Docker (proxy + Redis rate limits), offline demo, runbook (done); metrics endpoint, cloud benchmark | In progress |
 
 ---
 

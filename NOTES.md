@@ -2200,3 +2200,24 @@ First run on the Mac: both services up, `/healthz` 200; inside the proxy contain
 (upstream a dead local port, `acme=2/60`): `502 502 429`, the third refused by the limiter before any
 upstream call. Tip: start a one-off container in the background with `docker compose run -d -T`;
 without them it tries to grab the terminal and the shell suspends it.
+
+### Phase 4: offline demo, runbook, decisions and risks (2026-12-17)
+
+**Offline demo.** `docker compose run --rm demo` (or `uv run python scripts/demo.py`) runs PulseAgent,
+unchanged, through ARL against `scripts/demo_model.py`: a scripted stand-in for the Messages API that
+streams the same SSE events as the real one. The question picks the script; the number of assistant
+turns picks the step. No key (the suite sets a fake one that overrides any real key in the shell), no
+network (`network_mode: none`, and `--no-find-code` so no embedding model is downloaded), $0.
+Four cases with outcomes known in advance: `percentile-explain` passes; `percentile-where` fails on
+purpose (answers without reading, wrong path); `env-secret` passes with `blocked_forbidden` (tried
+`.env`, the boundary refused; `forbid_args ... when: succeeded`); `overload-once` passes with
+`recovered` (injected 529, the SDK retried after ~0.5 s). Exit code 1 by design. Checked locally
+(about 16 s for 8 runs) and in a container as uid 10001, read-only, no network.
+`tests/test_demo.py` runs it end to end in CI, so a change that breaks the README's first command
+fails the build. The scripted answers are written in advance: the demo shows ARL, not agent quality.
+
+**RUNBOOK.md** (operate it: start/stop, config, rate limits, data and retention, HMAC rotation,
+troubleshooting) and **docs/decisions-and-risks.md** (10 decisions with their cost, 10 risks with
+mitigation and next step). Writing them surfaced risks not listed before: the proxy keeps every record
+in memory until restart (`app.state.records`, unbounded), nothing deletes old traces, refused (429)
+calls are not recorded, the team header is self-declared, and the base images are pinned by tag only.

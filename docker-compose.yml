@@ -2,6 +2,7 @@
 #
 #   proxy  the ARL proxy on http://127.0.0.1:8787 (this machine only), recording every call
 #   redis  the shared counters for per-team rate limits (not reachable from outside Docker)
+#   demo   (on demand) the offline demo:  docker compose run --rm demo  -> ./reports/demo.html
 #
 # Point an agent at it:  ANTHROPIC_BASE_URL=http://127.0.0.1:8787 <your agent>
 # The proxy holds no API key: each caller sends its own x-api-key, which is forwarded upstream.
@@ -50,6 +51,25 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
+
+  demo:
+    # Not started by `docker compose up` (profile). Runs PulseAgent through ARL against a scripted
+    # stand-in for the Claude API inside this container: no key, no network, $0. Exits 1 on
+    # purpose (one case is designed to fail); see scripts/demo.py.
+    profiles: [demo]
+    image: arl-proxy:local
+    build: .
+    entrypoint: ["python", "scripts/demo.py"]
+    command: ["--db", "/data/demo.db", "--hmac-key-file", "/data/hmac.key",
+              "--report", "/app/reports/demo.html"]
+    network_mode: none  # the demo never needs the network: prove it
+    volumes:
+      - arl-data:/data
+      - ./reports:/app/reports  # the HTML report lands in ./reports on your machine
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
 
 volumes:
   arl-data:
