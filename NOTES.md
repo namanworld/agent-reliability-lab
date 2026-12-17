@@ -2166,3 +2166,37 @@ recorded twice (a 499 row and a 200 row) and `inflight.done()` ran twice. The ol
   as Anthropic uses, would need a Lua script: its decision depends on a value read inside Redis);
   requests only, not tokens per minute; no config file or CLI flag yet (`create_app(rate_limiter=...)`);
   refused calls aren't recorded as calls.
+
+### Phase 4: Docker (2026-12-17)
+
+`docker compose up --build` runs two services: `proxy` (the ARL proxy, published only on
+`127.0.0.1:8787`) and `redis` (rate-limit counters, no published port, no persistence). The proxy holds
+no API key (it forwards each caller's `x-api-key`); the SQLite store, call records and HMAC key live in
+the `arl-data` volume, created at first start, never in the image. Both containers run as non-root,
+read-only, with all Linux capabilities dropped and `no-new-privileges`.
+
+Secrets are kept out twice: the Dockerfile COPYs only named paths (pyproject, uv.lock, src, one script),
+and `.dockerignore` keeps `.env`, keys, traces, reports and `*.db` out of the build context entirely.
+Checked by building a context-only image: a planted `.env`, `.key` and `traces/` didn't get in.
+
+New flags on `scripts/run_proxy.py`: `--rate-limit TEAM=REQUESTS[/WINDOW_S]` (repeatable, `*` = every
+other team) and `--redis-url` (else `$ARL_REDIS_URL`; printed with any password hidden). The parser
+refuses anything but plain ASCII digits (`int()` alone accepts " 5", "+5", "1_000" and "٥"), zero,
+out-of-range values and a team given twice. `acme=0` is an error, not "block": 0 means "unlimited" in
+many tools, a dropped digit shouldn't lock a team out, and blocking would be its own flag (403, not 429).
+
+**Two permission bugs, both invisible when testing as root.** (1) One folder on the Mac,
+`src/arl/proxy`, was `700`. COPY keeps modes, so in the image it was root-only and the `arl` user got
+`No module named 'arl.proxy.app'`: Python couldn't see `proxy/__init__.py`, treated `arl.proxy` as an
+empty namespace package, and failed one level deeper than the real cause. (2) The first fix used
+`COPY --chmod=0644 scripts/run_proxy.py ...`, which also gives the folder COPY creates mode 0644, and
+a folder without `x` can't be entered ("Permission denied" on the script). Fix for both: one
+`chmod -R a+rX,go-w` in the build stage over src, .venv and scripts, then copy the folders across.
+Lesson: test a non-root image as its user; an image must not depend on the builder's file modes.
+
+First run on the Mac: both services up, `/healthz` 200; inside the proxy container `id` is
+`uid=10001(arl)`, `/app` holds only `.venv scripts src` (no `.env`), and `touch /app/x` is refused
+(read-only). Rate limit through the container, at $0
+(upstream a dead local port, `acme=2/60`): `502 502 429`, the third refused by the limiter before any
+upstream call. Tip: start a one-off container in the background with `docker compose run -d -T`;
+without them it tries to grab the terminal and the shell suspends it.
