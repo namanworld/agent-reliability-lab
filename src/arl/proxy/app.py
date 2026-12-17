@@ -78,6 +78,7 @@ from arl.proxy.hooks import (
     parse_hook_event,
 )
 from arl.proxy.inflight import InflightTracker
+from arl.proxy.ratelimit import DEFAULT_TENANT, TENANT_HEADER, RateLimiter
 from arl.proxy.record import CallRecord, CallRecorder, append_jsonl
 from arl.proxy.sse import SSEParser
 from arl.proxy.tool_faults import ToolFaultRegistry
@@ -113,7 +114,7 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 def forward_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
     """Forward end-to-end headers and request an uncompressed upstream response."""
-    excluded = HOP_BY_HOP | {"host", "content-length", "accept-encoding"}
+    excluded = HOP_BY_HOP | {"host", "content-length", "accept-encoding", TENANT_HEADER}
     forwarded = {
         name: value for name, value in headers.items() if name.lower() not in excluded
     }
@@ -138,6 +139,7 @@ def create_app(
     hmac_key: bytes | None = None,
     capture_tool_content: bool = False,
     security: SecuritySpec | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     if security is None:
         security = SecuritySpec()
@@ -171,6 +173,7 @@ def create_app(
     app.state.inflight = InflightTracker()
     app.state.faults = FaultRegistry()
     app.state.tool_faults = ToolFaultRegistry()
+    app.state.rate_limiter = rate_limiter
     inflight = app.state.inflight
     faults = app.state.faults
     tool_faults = app.state.tool_faults
@@ -297,6 +300,40 @@ def create_app(
         body = await request.body()
         if run_id is not None and inflight.is_closed(run_id):
             return closed_run_response()
+        if rate_limiter is not None:
+            team = request.headers.get(TENANT_HEADER, DEFAULT_TENANT)
+            try:
+                decision = await rate_limiter.check(team)
+                if decision.degraded:
+                    logger.warning("Rate limiter unavailable (Redis); letting the request through")
+            except ValueError:
+                return JSONResponse(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": f"Invalid {TENANT_HEADER} header",
+                        },
+                    },
+                    status_code=400,
+                )
+            if not decision.allowed:
+                headers = (
+                    {"retry-after": str(decision.retry_after_s)}
+                    if decision.retry_after_s is not None
+                    else {}
+                )
+                return JSONResponse(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "rate_limit_error",
+                            "message": "Rate limit exceeded",
+                        },
+                    },
+                    status_code=429,
+                    headers=headers,
+                )
         try:
             parsed = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -343,6 +380,14 @@ def create_app(
                 content=body,
             )
             response = await client.send(upstream_request, stream=True)
+        except asyncio.CancelledError:
+            recorder.outcome = "client_disconnected"
+            keep(
+                recorder,
+                status=499,
+                total_ms=(time.perf_counter() - t0) * 1000,
+            )
+            raise
         except httpx.HTTPError as exc:
             recorder.outcome = "upstream_error"
             keep(
@@ -365,6 +410,14 @@ def create_app(
         if not stream or response.status_code >= 400:
             try:
                 content = await response.aread()
+            except asyncio.CancelledError:
+                recorder.outcome = "client_disconnected"
+                keep(
+                    recorder,
+                    status=499,
+                    total_ms=(time.perf_counter() - t0) * 1000,
+                )
+                raise
             except httpx.HTTPError as exc:
                 recorder.outcome = "upstream_error"
                 keep(
