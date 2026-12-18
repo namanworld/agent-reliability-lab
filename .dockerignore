@@ -1,0 +1,36 @@
+# Everything listed here is never sent to the Docker builder, so no COPY line can pick it up by
+# mistake. The Dockerfile only COPYs named folders anyway; this is the second guard.
+
+# Secrets and local config
+.env
+.env.*
+*.key
+*.pem
+.config/
+
+# Traces, results and reports: they can hold prompts, answers and tool output
+traces/
+reports/
+evals/results/
+*.db
+*.db-*
+*.jsonl.gz
+
+# Local environments, caches and build output
+.venv/
+.pulse_index/
+__pycache__/
+*.py[oc]
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info
+
+# Not needed to run the proxy
+.git/
+.github/
+docs/
+tests/
+NOTES.md
+.DS_Store

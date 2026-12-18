@@ -1,0 +1,75 @@
+# ARL with Docker:   docker compose up --build
+#
+#   proxy  the ARL proxy on http://127.0.0.1:8787 (this machine only), recording every call
+#   redis  the shared counters for per-team rate limits (not reachable from outside Docker)
+#   demo   (on demand) the offline demo:  docker compose run --rm demo  -> ./reports/demo.html
+#
+# Point an agent at it:  ANTHROPIC_BASE_URL=http://127.0.0.1:8787 <your agent>
+# The proxy holds no API key: each caller sends its own x-api-key, which is forwarded upstream.
+# Traces, the SQLite store and the HMAC key live in the `arl-data` volume, not in the image.
+
+name: arl
+
+services:
+  redis:
+    image: redis:7-alpine
+    # Counters only: no snapshots, no append-only file. Losing them on restart is fine.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    # No `ports:` on purpose: only containers on this compose network can reach Redis.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
+    # Start as the image's own `redis` user. As root, the image's start script would try to chown
+    # and switch user, which cap_drop: [ALL] (rightly) forbids.
+    user: redis
+    read_only: true
+    tmpfs: [/data]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  proxy:
+    build: .
+    image: arl-proxy:local
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      ARL_REDIS_URL: redis://redis:6379/0
+    # Extra flags for scripts/run_proxy.py. Repeat --rate-limit per team; '*' = every team not listed.
+    command: ["--rate-limit", "*=600/60"]
+    ports:
+      # HOST_IP:HOST_PORT:CONTAINER_PORT. 127.0.0.1 keeps it on this machine. Writing just
+      # "8787:8787" would publish it on every network interface (other devices on your Wi-Fi).
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - arl-data:/data
+    read_only: true  # the code can't be changed at run time; /data (volume) and /tmp are writable
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  demo:
+    # Not started by `docker compose up` (profile). Runs PulseAgent through ARL against a scripted
+    # stand-in for the Claude API inside this container: no key, no network, $0. Exits 1 on
+    # purpose (one case is designed to fail); see scripts/demo.py.
+    profiles: [demo]
+    image: arl-proxy:local
+    build: .
+    entrypoint: ["python", "scripts/demo.py"]
+    command: ["--db", "/data/demo.db", "--hmac-key-file", "/data/hmac.key",
+              "--report", "/app/reports/demo.html"]
+    network_mode: none  # the demo never needs the network: prove it
+    volumes:
+      - arl-data:/data
+      - ./reports:/app/reports  # the HTML report lands in ./reports on your machine
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  arl-data:

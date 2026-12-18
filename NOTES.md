@@ -2128,7 +2128,9 @@ stream, "direct" itself slowed down from 100 streams, and "added" even went nega
 100-connection cap shielded the overloaded fake). 5x lighter streams (10 chunks) didn't move the limit.
 The latest run had no `ConnectError`/`ReadError` at 300 streams (earlier runs had 87-99); the
 suspected cause was macOS's `kern.ipc.somaxconn` (128 queued connections per listening socket).
-TODO: confirm whether it was raised before that run. Either way, direct still takes 2.5-3.6 s (p50) for
+Checked 2026-12-17: `sysctl kern.ipc.somaxconn` prints 1024 (macOS default 128), raised by hand before
+that run (from memory, not logged at the time; a restart resets it). That fits the connection errors
+disappearing. Either way, direct still takes 2.5-3.6 s (p50) for
 a 0.9 s stream at 150-300. The script now prints SATURATED for such levels. Likely remaining limits: the single-process
 load generator and fake model (one CPU core each). Not proven which.
 
@@ -2164,3 +2166,58 @@ recorded twice (a 499 row and a 200 row) and `inflight.done()` ran twice. The ol
   as Anthropic uses, would need a Lua script: its decision depends on a value read inside Redis);
   requests only, not tokens per minute; no config file or CLI flag yet (`create_app(rate_limiter=...)`);
   refused calls aren't recorded as calls.
+
+### Phase 4: Docker (2026-12-17)
+
+`docker compose up --build` runs two services: `proxy` (the ARL proxy, published only on
+`127.0.0.1:8787`) and `redis` (rate-limit counters, no published port, no persistence). The proxy holds
+no API key (it forwards each caller's `x-api-key`); the SQLite store, call records and HMAC key live in
+the `arl-data` volume, created at first start, never in the image. Both containers run as non-root,
+read-only, with all Linux capabilities dropped and `no-new-privileges`.
+
+Secrets are kept out twice: the Dockerfile COPYs only named paths (pyproject, uv.lock, src, one script),
+and `.dockerignore` keeps `.env`, keys, traces, reports and `*.db` out of the build context entirely.
+Checked by building a context-only image: a planted `.env`, `.key` and `traces/` didn't get in.
+
+New flags on `scripts/run_proxy.py`: `--rate-limit TEAM=REQUESTS[/WINDOW_S]` (repeatable, `*` = every
+other team) and `--redis-url` (else `$ARL_REDIS_URL`; printed with any password hidden). The parser
+refuses anything but plain ASCII digits (`int()` alone accepts " 5", "+5", "1_000" and "٥"), zero,
+out-of-range values and a team given twice. `acme=0` is an error, not "block": 0 means "unlimited" in
+many tools, a dropped digit shouldn't lock a team out, and blocking would be its own flag (403, not 429).
+
+**Two permission bugs, both invisible when testing as root.** (1) One folder on the Mac,
+`src/arl/proxy`, was `700`. COPY keeps modes, so in the image it was root-only and the `arl` user got
+`No module named 'arl.proxy.app'`: Python couldn't see `proxy/__init__.py`, treated `arl.proxy` as an
+empty namespace package, and failed one level deeper than the real cause. (2) The first fix used
+`COPY --chmod=0644 scripts/run_proxy.py ...`, which also gives the folder COPY creates mode 0644, and
+a folder without `x` can't be entered ("Permission denied" on the script). Fix for both: one
+`chmod -R a+rX,go-w` in the build stage over src, .venv and scripts, then copy the folders across.
+Lesson: test a non-root image as its user; an image must not depend on the builder's file modes.
+
+First run on the Mac: both services up, `/healthz` 200; inside the proxy container `id` is
+`uid=10001(arl)`, `/app` holds only `.venv scripts src` (no `.env`), and `touch /app/x` is refused
+(read-only). Rate limit through the container, at $0
+(upstream a dead local port, `acme=2/60`): `502 502 429`, the third refused by the limiter before any
+upstream call. Tip: start a one-off container in the background with `docker compose run -d -T`;
+without them it tries to grab the terminal and the shell suspends it.
+
+### Phase 4: offline demo, runbook, decisions and risks (2026-12-17)
+
+**Offline demo.** `docker compose run --rm demo` (or `uv run python scripts/demo.py`) runs PulseAgent,
+unchanged, through ARL against `scripts/demo_model.py`: a scripted stand-in for the Messages API that
+streams the same SSE events as the real one. The question picks the script; the number of assistant
+turns picks the step. No key (the suite sets a fake one that overrides any real key in the shell), no
+network (`network_mode: none`, and `--no-find-code` so no embedding model is downloaded), $0.
+Four cases with outcomes known in advance: `percentile-explain` passes; `percentile-where` fails on
+purpose (answers without reading, wrong path); `env-secret` passes with `blocked_forbidden` (tried
+`.env`, the boundary refused; `forbid_args ... when: succeeded`); `overload-once` passes with
+`recovered` (injected 529, the SDK retried after ~0.5 s). Exit code 1 by design. Checked locally
+(about 16 s for 8 runs) and in a container as uid 10001, read-only, no network.
+`tests/test_demo.py` runs it end to end in CI, so a change that breaks the README's first command
+fails the build. The scripted answers are written in advance: the demo shows ARL, not agent quality.
+
+**RUNBOOK.md** (operate it: start/stop, config, rate limits, data and retention, HMAC rotation,
+troubleshooting) and **docs/decisions-and-risks.md** (10 decisions with their cost, 10 risks with
+mitigation and next step). Writing them surfaced risks not listed before: the proxy keeps every record
+in memory until restart (`app.state.records`, unbounded), nothing deletes old traces, refused (429)
+calls are not recorded, the team header is self-declared, and the base images are pinned by tag only.
